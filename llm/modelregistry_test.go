@@ -51,6 +51,7 @@ func TestModelRegistry_BuiltInResolution(t *testing.T) {
 	}{
 		// OpenAI models — verified July 2026 from platform.openai.com/docs/models
 		{"gpt-5.4", 1050000, 128000, "tiktoken/o200k_base"},
+		{"gpt-6.3-astra", 1050000, 128000, "tiktoken/o200k_base"},
 		// OpenAI models — verified November 2026 from developers.openai.com/api/docs/models
 		{"gpt-6.2-sol", 1050000, 128000, "tiktoken/o200k_base"},
 		{"gpt-6.2-astra", 1050000, 128000, "tiktoken/o200k_base"},

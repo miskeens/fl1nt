@@ -20,6 +20,7 @@ func TestOpenAIModelReasoningOptions(t *testing.T) {
 		{"gpt-6-astra", []string{"low", "medium", "high", "xhigh", "max"}, "low", "low"},
 		{"gpt-6.2-sol", []string{"low", "medium", "high", "xhigh", "max"}, "low", "low"},
 		{"gpt-6.2-astra", []string{"low", "medium", "high", "xhigh", "max"}, "low", "low"},
+		{"gpt-6.3-astra", []string{"low", "medium", "high", "xhigh", "max"}, "low", "low"},
 		{"gpt-6.1-sol", []string{"low", "medium", "high", "xhigh", "max"}, "low", "low"},
 		{"gpt-5-pro", []string{"high"}, "high", "high"},
 		{"gpt-5.2-pro", []string{"medium", "high", "xhigh"}, "medium", "medium"},

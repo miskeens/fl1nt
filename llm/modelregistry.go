@@ -1221,7 +1221,15 @@ func (r *ModelRegistry) fetchFromHuggingFace(ctx context.Context, model string) 
 func makeBuiltInRegistry() map[string]ModelMetadata {
 	return map[string]ModelMetadata{
 		// ── OpenAI models ───────────────────────────────────────────────
-		// GPT-6.2 (current frontier, Nov 2026): Sol and Astra share the
+		// https://developers.openai.com/api/docs/models/gpt-6.3-astra
+		"gpt-6.3-astra": {
+			ContextWindow: 1050000,
+			OutputLimit:   128000,
+			TokenizerType: "tiktoken/o200k_base",
+			Family:        "openai_flagship",
+			Capabilities:  &ModelCapabilities{Attachment: true, Reasoning: true, ToolCall: true},
+		},
+		// GPT-6.2 (Nov 2026): Sol and Astra share the
 		// family's 1.05M context and 128K max output; reasoning models (no
 		// temperature), Responses API. Verified against
 		// developers.openai.com/api/docs/models/{gpt-6.2-sol,gpt-6.2-astra}.
@@ -1706,18 +1714,16 @@ func makeBuiltInRegistry() map[string]ModelMetadata {
 			Family:        "deepseek",
 			Capabilities:  &ModelCapabilities{Reasoning: true, Temperature: true, ToolCall: true},
 		},
+		// Legacy IDs deepseek-v4-flash and deepseek-v4-flash-vision-exp both
+		// route to V4.1-Flash-1017 on the DeepSeek API (see pricing above).
 		"deepseek-v4-flash": {
 			ContextWindow: 1000000,
 			OutputLimit:   384000,
 			TokenizerType: "approximate",
 			Family:        "deepseek",
-			Capabilities:  &ModelCapabilities{Reasoning: true, Temperature: true, ToolCall: true},
+			Capabilities:  &ModelCapabilities{Attachment: true, Reasoning: true, Temperature: true, ToolCall: true},
 		},
-		// deepseek-flash — DeepSeek-V4.1-Flash: a multimodal (text + image
-		// input) MoE with a 1M-token context and a continuously controllable
-		// reasoning effort (integer 1–100). Supports function calling;
-		// recommended sampling is temperature 1.0 / top_p 0.95.
-		// Source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash
+		// V4.1-Flash accepts images alongside text: https://api-docs.deepseek.com/guides/vision/
 		"deepseek-flash": {
 			ContextWindow: 1000000,
 			OutputLimit:   384000,
@@ -1725,12 +1731,6 @@ func makeBuiltInRegistry() map[string]ModelMetadata {
 			Family:        "deepseek",
 			Capabilities:  &ModelCapabilities{Attachment: true, Reasoning: true, Temperature: true, ToolCall: true},
 		},
-		// deepseek-v4-flash-vision-exp — experimental V4 Flash variant that
-		// additionally accepts image input (JPEG/PNG/GIF/WebP) alongside the
-		// same 1M context / 384K max output as V4 Flash. Images are billed
-		// as input tokens, capped at 384 tokens per image after an automatic
-		// downscale to roughly 800×800.
-		// Source: https://api-docs.deepseek.com/guides/vision/
 		"deepseek-v4-flash-vision-exp": {
 			ContextWindow: 1000000,
 			OutputLimit:   384000,
