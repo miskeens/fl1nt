@@ -106,9 +106,9 @@ type ShellEffectDigest struct {
 	Arbitrary  bool     `json:"arbitrary"`
 	Reversible bool     `json:"reversible"`
 	// Provenance lists recognized PowerShell NetEgress derivations for display
-	// only. Empty means unavailable, not modeled or confirmed. Flowsh v0.9.1
-	// does not emit these rule IDs. This field is not serialized into the
-	// judge digest.
+	// only. Empty means unavailable, not modeled or confirmed (the smallest
+	// flowsh release to emit these rule IDs is v0.9.2). This field is not
+	// serialized into the judge digest.
 	Provenance []string `json:"-"`
 }
 

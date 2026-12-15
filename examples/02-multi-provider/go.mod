@@ -1,6 +1,6 @@
 module example.com/fl1nt/example02
 
-go 1.27.4
+go 1.27.5
 
 require github.com/v0lka/fl1nt v0.0.0
 

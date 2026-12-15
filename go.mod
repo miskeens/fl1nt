@@ -1,6 +1,6 @@
 module github.com/v0lka/fl1nt
 
-go 1.27.4
+go 1.27.5
 
 require (
 	codeberg.org/readeck/go-readability/v2 v2.1.2
@@ -11,7 +11,7 @@ require (
 	github.com/mark3labs/mcp-go v1.8.0
 	github.com/openai/openai-go v1.12.0
 	github.com/pkoukk/tiktoken-go v0.1.8
-	github.com/v0lka/flowsh v0.9.1
+	github.com/v0lka/flowsh v0.10.0
 	golang.org/x/image v0.45.0
 	golang.org/x/net v0.62.0
 	golang.org/x/sys v0.49.0

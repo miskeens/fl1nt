@@ -89,6 +89,10 @@ The marker is evidence only: it never suppresses a criterion. A shape that still
 
 *2026-12-05.* `ShellEffectDigest.Provenance` optionally lists the distinct, sorted Flowsh PowerShell `NetEgress` rule IDs for that effect key: `ps.net.egress.opaque-body` (text marker in an opaque body), `ps.net.egress.method-name` (method-name match without a resolved receiver type), and `ps.net.egress.modeled` (modeled egress, possibly with an unresolved target). Mixed evidence is retained. The pinned Flowsh v0.9.1 does not emit these rule IDs, so provenance is unavailable in standalone builds with that version. Missing or unknown rules are not evidence of a modeled operation. No rule proves that a transfer ran. The field is excluded from JSON; the v1 judge wire, signature, score, criteria, and network flow roles are unchanged.
 
+## Amendment (Go-only egress provenance emitted)
+
+*2026-12-15.* Flowsh v0.10.0 is pinned. It emits the classified PowerShell `NetEgress` rule IDs introduced in v0.9.2, so `ShellEffectDigest.Provenance` is now populated in standalone builds. The allowlist, mixed-evidence retention, JSON exclusion and decision semantics above are unchanged.
+
 ## Historical Note
 
 *2026-12-03.* The judge surface named in `Related` above is no longer in this repository. `StrictJudgeRequest` and its `AnalysisContext` field do not exist here. The digest's current path is: `tools.AnalyzeShellCommandForJudge` (or `tools.AnalyzeShellCommandForJudgeWithDialect`) produces a `tools.ShellAnalysis`; `tools.WithShellAnalysis` attaches it to the request context; `tools.ShellAnalysisFrom` reads it back; and `tools.ShellJudgeOutcome(ctx, toolName)` turns it into the deterministic `tools.JudgeOutcome` (failing closed with `ReasonCodeCommandAnalysisUnavailable` when the attachment carries an error). The LLM-powered advisory/strict judges themselves are not part of this module — only their prompt templates remain, as the exported strings `JudgeSystem`, `JudgeStrictSystem` and `StepLimitSystem` in `tools/judgeprompts`. The digest, its schema tag, its criteria and its signature are unchanged by that move.

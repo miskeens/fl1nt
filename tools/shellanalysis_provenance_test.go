@@ -54,9 +54,8 @@ func TestShellDigestEgressProvenance(t *testing.T) {
 	}
 }
 
-func TestPowerShellEgressWithoutProvenanceRule(t *testing.T) {
-	// The v0.9.1 pin reports NetEgress but emits no classified provenance.
-	// When updating to an emitting release, test the actual rule IDs here.
+func TestPowerShellEgressProvenanceRule(t *testing.T) {
+	// The v0.10.0 pin reports NetEgress with classified provenance rules.
 	// The command is analyzed as text; no PowerShell or network call runs.
 	input := shellCorpusInput(t, `Invoke-WebRequest -Uri https://example.invalid/`)
 	analysis, err := AnalyzeShellCommandForJudge(t.Context(), "posh_exec", input)
@@ -69,8 +68,8 @@ func TestPowerShellEgressWithoutProvenanceRule(t *testing.T) {
 			continue
 		}
 		found = true
-		if effect.Provenance != nil {
-			t.Errorf("NetEgress provenance = %v, want nil with Flowsh v0.9.1", effect.Provenance)
+		if want := []string{ShellEgressProvenanceModeled}; !slices.Equal(effect.Provenance, want) {
+			t.Errorf("NetEgress provenance = %v, want %v with Flowsh v0.10.0", effect.Provenance, want)
 		}
 	}
 	if !found {

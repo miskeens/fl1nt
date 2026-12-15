@@ -26,7 +26,7 @@ Two standing criteria gate every change:
 
 ## Development
 
-- Go `1.27.4` (see `go.mod`). The `go` directive and the `go-version` pins in `.github/workflows/ci.yml` must stay in lockstep.
+- Go `1.27.5` (see `go.mod`). The `go` directive and the `go-version` pins in `.github/workflows/ci.yml` must stay in lockstep.
 - `make build` — build every package
 - `make test` — run the test suite
 - `make lint` — golangci-lint (config in `.golangci.yml`, v2 schema; runs the enabled linters, `govet` among them, plus the `gofmt` formatter)

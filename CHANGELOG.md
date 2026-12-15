@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.4.4] — 2026-12-15
+
+### Changed
+
+- Upgraded `github.com/v0lka/flowsh` from `v0.9.1` to `v0.10.0`. The dependency's frozen contracts stay at `effect-ir/v2` and `flowsh/v3`; the new `api.Parse` surface is additive. PowerShell `NetEgress` provenance rules (available since Flowsh `v0.9.2`) are now emitted, so `tools.ShellEffectDigest.Provenance` is populated in standalone builds. Flowsh `v0.10.0` requires Go `1.27.5`, so the root module, the example modules, CI and the documented toolchain pin move to `1.27.5` together. Shell analysis gains the tightened and broadened rules from the release (download-then-run cradle linking, shell `-c` payload recursion, SSH stdin egress, package-manager/curl/git coverage and the listed fixes); no fl1nt API changed.
+
 ## [v0.4.2] — 2026-12-10
 
 ### Fixed

@@ -1,6 +1,6 @@
 module example.com/fl1nt/example08
 
-go 1.27.4
+go 1.27.5
 
 require github.com/v0lka/fl1nt v0.0.0
 
@@ -23,7 +23,7 @@ require (
 	github.com/tidwall/match v1.1.1 // indirect
 	github.com/tidwall/pretty v1.2.1 // indirect
 	github.com/tidwall/sjson v1.2.5 // indirect
-	github.com/v0lka/flowsh v0.9.1 // indirect
+	github.com/v0lka/flowsh v0.10.0 // indirect
 	golang.org/x/image v0.45.0 // indirect
 	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sys v0.49.0 // indirect
