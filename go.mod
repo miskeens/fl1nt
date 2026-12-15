@@ -11,7 +11,7 @@ require (
 	github.com/mark3labs/mcp-go v1.8.0
 	github.com/openai/openai-go v1.12.0
 	github.com/pkoukk/tiktoken-go v0.1.8
-	github.com/v0lka/flowsh v0.10.2
+	github.com/v0lka/flowsh v0.10.3
 	golang.org/x/image v0.45.0
 	golang.org/x/net v0.62.0
 	golang.org/x/sys v0.49.0

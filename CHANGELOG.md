@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.4.7] — 2026-12-15
+
+### Fixed
+
+- Pinned `github.com/v0lka/flowsh` to `v0.10.3`, reverting the blanket detached-job ⊤ added in `v0.10.1`: a background/coprocess statement is analyzed for its own concrete effects again (`sleep 5 &` stays bounded/Low instead of degrading to ⊤ while the report carries no bound). Only a child-shell program launched detached (`bash -c '…' &`, `coproc bash -c …`, or a statically-known stdin body) keeps the sink's ⊤. The `sqlite3` attached-schema scoping from `v0.10.1`/`v0.10.2` is unchanged. No fl1nt API changed.
+
 ## [v0.4.6] — 2026-12-15
 
 ### Fixed
