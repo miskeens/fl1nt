@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.4.6] — 2026-12-15
+
+### Fixed
+
+- Pinned `github.com/v0lka/flowsh` to `v0.10.2`, closing a `sqlite3` analysis regression in `v0.10.1`: `ATTACH ... AS main` / `AS temp` is rejected by SQLite while the remaining statements still execute against the opened database, so the built-in schema names are never treated as attached-schema scoping and the main-database write stays reported. `TEMP`-qualified mutations are non-main storage, and a redirection-only background statement (`> f &`) carries the detached-job ⊤ like any other background job. No fl1nt API changed.
+
 ## [v0.4.5] — 2026-12-15
 
 ### Fixed
