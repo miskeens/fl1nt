@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.4.5] — 2026-12-15
+
+### Fixed
+
+- Pinned `github.com/v0lka/flowsh` to `v0.10.1`, fixing two regressions introduced by `v0.10.0` in the deterministic shell analysis: a background/`coproc` job is again reported conservative with a ⊤ `CodeExec` (the shell `-c` payload recursion had silently bounded detached jobs), and a `sqlite3` mutation scoped to an `ATTACH`ed schema no longer fabricates an `FSWrite` on the opened database. No fl1nt API changed.
+
 ## [v0.4.4] — 2026-12-15
 
 ### Changed
