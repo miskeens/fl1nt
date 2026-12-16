@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.4.8] — 2026-12-16
+
+### Changed
+
+- Upgraded `github.com/v0lka/flowsh` from `v0.10.3` to `v0.11.0`. The dependency's frozen contracts stay at `effect-ir/v2` and `flowsh/v3`. The `engine` package — the effect IR fl1nt's shell analysis consumes — is unchanged in the release, and fl1nt never calls the `api.Parse` surface (whose contract tag moves to `parse-surface/v2`), so no fl1nt API changed and no fl1nt code needed adapting. Shell analysis gains the release's fail-closed fixes: GNU `getopt_long` option grammar for `env` (a `-S` split string in any spelling consumes the rest of the line, so trailing words are never bound as a benign effective command), nameref and subscripted writes to `PATH`/`BASH_CMDS` planting the resolution shadow, `export`/`declare` `NAME+=value` appending like a plain assignment, host-assumed values never deciding a `case` match and `case` patterns expanding with bash's pattern rule, `git remote show` reporting its network egress, git writes kept behind option scoping and read forms, sqlite3's archive split and dot-command scan failing closed, nuget's dynamic verb never read as `list`, and array subscripts kept in assignment words. The example modules that carry flowsh transitively (07, 08, 09, 10, 12, 13 and 17) move to `v0.11.0` together with the root module.
+
 ## [v0.4.7] — 2026-12-15
 
 ### Fixed
