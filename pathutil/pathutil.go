@@ -60,10 +60,15 @@ func IsWithinPath(parent, child string) (bool, error) {
 // This is the primitive consulted by tool-argument path-locality checks
 // (judge fast-path auto-approval, file-tool judges, symlink inside/outside
 // classification, working-directory validation): a tool path that is local
-// must be recognized as such regardless of letter case. Existing paths are
-// already case-normalized by EvalSymlinks inside ResolveExistingPrefix, so
-// the folding only matters for not-yet-existing paths (e.g. write_file
-// targets) whose longest existing prefix cannot carry the canonical casing.
+// must be recognized as such regardless of letter case. The folding applies
+// to existing and not-yet-existing paths alike: EvalSymlinks inside
+// ResolveExistingPrefix resolves symlinks but does NOT normalize letter
+// case on a case-insensitive filesystem (APFS and NTFS keep the caller's
+// spelling), so an existing "…/project" stays spelled that way and would
+// compare unequal against an "…/Project" root without the fold. (A
+// write_file target with no existing tail is merely the most common case.)
+// [CanonicalPath] is the re-spelling counterpart when an identity form,
+// not a containment verdict, is what the caller needs.
 //
 // Case folding never weakens escape prevention: it can only cause an
 // otherwise-mismatched path to be considered "within" a root; the ".."
@@ -241,6 +246,14 @@ func SplitPathComponents(absPath string) []string {
 // Hosts that already resolve the flag once at session-root resolution time
 // and pass it down explicitly (via [tools.WithCaseInsensitivePaths]) keep
 // working unchanged; the memoization is transparent to them.
+//
+// Identity comparisons — "does path A denote the same location as path B"
+// — must NOT call this. [CanonicalPath] and [SamePath] recover the on-disk
+// case by READING the directories involved (one ReadDir per component) and
+// never write, which is what keeps them safe on detached goroutines and in
+// directories the process must not write to; routing such a comparison
+// through the probe re-introduces a transient file per probed directory on
+// exactly the paths that must stay write-free.
 func DetectCaseInsensitive(dir string) bool {
 	probeDir, ok := existingAncestorDir(filepath.Clean(dir))
 	if !ok {
