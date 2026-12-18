@@ -48,6 +48,19 @@ func TestStepsToMessages_CarriesReasoningItems(t *testing.T) {
 	}
 }
 
+func TestStepsToMessages_CarriesToolResultError(t *testing.T) {
+	step := makeStep("", "tool failed", 1)
+	step.IsError = true
+
+	messages := stepsToMessages([]Step{step})
+	if len(messages) != 2 || messages[1].Role != "tool" {
+		t.Fatalf("messages = %+v, want assistant and tool result", messages)
+	}
+	if !messages[1].ToolResultIsError {
+		t.Fatal("compacted tool result lost its error state")
+	}
+}
+
 // TestStepsToMessages_GroupedCarriesReasoningItems verifies the grouped
 // branch carries the group's leading step ReasoningContent and
 // ReasoningItems, mirroring buildGroupedMessages.

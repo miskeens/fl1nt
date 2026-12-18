@@ -937,10 +937,11 @@ func (cw *ContextWindow) buildToolMsg(step Step, idx int, protectedIndices map[i
 	}
 
 	msg := llm.Message{
-		Role:       "tool",
-		Content:    observation,
-		ToolCallID: step.Action.ID,
-		Untrusted:  untrusted,
+		Role:              "tool",
+		Content:           observation,
+		ToolCallID:        step.Action.ID,
+		ToolResultIsError: step.IsError,
+		Untrusted:         untrusted,
 	}
 	if imagesKept {
 		msg.ContentBlocks = step.Images

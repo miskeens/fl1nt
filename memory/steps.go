@@ -64,9 +64,10 @@ func toolMsgFromStep(step Step) llm.Message {
 		observation += flattenedToolImages(len(step.Images))
 	}
 	return llm.Message{
-		Role:       "tool",
-		Content:    observation,
-		ToolCallID: step.Action.ID,
+		Role:              "tool",
+		Content:           observation,
+		ToolCallID:        step.Action.ID,
+		ToolResultIsError: step.IsError,
 	}
 }
 

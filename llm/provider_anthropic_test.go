@@ -315,6 +315,51 @@ func TestAnthropicProvider_ConvertMessage(t *testing.T) {
 	}
 }
 
+func TestAnthropicProvider_ConvertMessageCarriesToolResultError(t *testing.T) {
+	p, _ := NewAnthropicProvider(AnthropicProviderConfig{APIKey: "test-key"})
+	image := ContentBlock{Type: "image", MediaType: "image/png", ImageB64: "aW1hZ2U="}
+
+	tests := []struct {
+		name            string
+		msg             Message
+		visionDowngrade bool
+	}{
+		{name: "text", msg: Message{Role: "tool", Content: "failed", ToolCallID: "tc-1", ToolResultIsError: true}},
+		{name: "images", msg: Message{Role: "tool", Content: "failed", ToolCallID: "tc-1", ToolResultIsError: true, ContentBlocks: []ContentBlock{image}}},
+		{name: "vision downgrade", msg: Message{Role: "tool", Content: "failed", ToolCallID: "tc-1", ToolResultIsError: true, ContentBlocks: []ContentBlock{image}}, visionDowngrade: true},
+		{name: "success remains false", msg: Message{Role: "tool", Content: "ok", ToolCallID: "tc-1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := p.convertMessage(tt.msg, nil, tt.visionDowngrade)
+			if err != nil {
+				t.Fatalf("convertMessage: %v", err)
+			}
+			wire, err := json.Marshal(got.Content)
+			if err != nil {
+				t.Fatalf("marshal tool result: %v", err)
+			}
+			var blocks []map[string]any
+			if err := json.Unmarshal(wire, &blocks); err != nil {
+				t.Fatalf("unmarshal tool result: %v", err)
+			}
+			wantError := tt.msg.ToolResultIsError
+			foundToolResult := false
+			for _, block := range blocks {
+				if block["type"] == "tool_result" {
+					foundToolResult = true
+					if block["is_error"] == true != wantError {
+						t.Errorf("tool_result is_error = %v, want %v: %s", block["is_error"], wantError, wire)
+					}
+				}
+			}
+			if !foundToolResult {
+				t.Fatalf("tool result missing from wire content: %s", wire)
+			}
+		})
+	}
+}
+
 func TestAnthropicProvider_ConvertMessage_AssistantWithToolCalls(t *testing.T) {
 	p, _ := NewAnthropicProvider(AnthropicProviderConfig{APIKey: "test-key"})
 

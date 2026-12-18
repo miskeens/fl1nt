@@ -118,6 +118,25 @@ func TestBuildPromptWithReasoningContent(t *testing.T) {
 	}
 }
 
+func TestBuildPromptCarriesToolResultError(t *testing.T) {
+	counter := llm.NewSimpleTokenCounter()
+	tracker := llm.NewContextTokenTracker(counter)
+	cw := NewContextWindow(ContextWindowConfig{SystemPrompt: "System", ModelMeta: testModelMeta(128000), Tracker: tracker, Thresholds: testThresholds()})
+	step := makeStep("", "tool failed", 1)
+	step.IsError = true
+	cw.AddStep(step)
+
+	for _, msg := range cw.BuildPrompt() {
+		if msg.Role == "tool" {
+			if !msg.ToolResultIsError {
+				t.Fatal("tool result lost its error state")
+			}
+			return
+		}
+	}
+	t.Fatal("BuildPrompt did not include a tool result")
+}
+
 // TestBuildPromptOrdering verifies that BuildPrompt returns messages in correct order.
 func TestBuildPromptOrdering(t *testing.T) {
 	counter := llm.NewSimpleTokenCounter()

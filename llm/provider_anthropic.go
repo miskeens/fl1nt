@@ -755,7 +755,7 @@ func (p *AnthropicProvider) convertMessage(msg Message, mapping *toolNameMapping
 			return anthropic.Message{
 				Role: anthropic.RoleUser,
 				Content: []anthropic.MessageContent{
-					anthropic.NewToolResultMessageContent(sanitizeAnthropicToolID(msg.ToolCallID), content, false),
+					anthropic.NewToolResultMessageContent(sanitizeAnthropicToolID(msg.ToolCallID), content, msg.ToolResultIsError),
 				},
 			}, nil
 		}
@@ -763,11 +763,11 @@ func (p *AnthropicProvider) convertMessage(msg Message, mapping *toolNameMapping
 			return anthropic.Message{
 				Role: anthropic.RoleUser,
 				Content: []anthropic.MessageContent{
-					anthropic.NewToolResultMessageContent(sanitizeAnthropicToolID(msg.ToolCallID), msg.Content, false),
+					anthropic.NewToolResultMessageContent(sanitizeAnthropicToolID(msg.ToolCallID), msg.Content, msg.ToolResultIsError),
 				},
 			}, nil
 		}
-		toolResult := anthropic.NewToolResultMessageContent(sanitizeAnthropicToolID(msg.ToolCallID), msg.Content, false)
+		toolResult := anthropic.NewToolResultMessageContent(sanitizeAnthropicToolID(msg.ToolCallID), msg.Content, msg.ToolResultIsError)
 		for _, img := range images {
 			toolResult.Content = append(toolResult.Content,
 				anthropic.NewImageMessageContent(anthropic.MessageContentSource{
