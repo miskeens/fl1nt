@@ -27,6 +27,17 @@ type Step struct {
 	Action llm.ToolCall `json:"action"`
 	// Observation is the tool result (possibly truncated) fed back to the model.
 	Observation string `json:"observation"`
+	// Pending marks the step as an INTERRUPTED tool call recorded by a
+	// cooperative pause while the call was in flight: the model's thought,
+	// reasoning and the action were received and are preserved, but the call
+	// has no observation yet (Observation is empty). The host's resume path
+	// substitutes one before the trajectory is seeded into a ContextWindow or
+	// persisted — a consumer that rebuilds a prompt must never render a
+	// Pending step as a completed assistant+tool pair without substituting the
+	// observation. False for every ordinary step. Additive and wire-compatible:
+	// a step serialized without the field decodes as not-pending, so every
+	// existing checkpoint loads unchanged.
+	Pending bool `json:"pending,omitempty"`
 	// IsError is true when the tool execution returned an error result
 	// (ToolResult.IsError). Used by the mutation gate to avoid counting failed
 	// mutating tools (e.g. a write_file that errored) as successful mutations.

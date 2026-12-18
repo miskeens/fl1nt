@@ -45,6 +45,8 @@ type CompactionThresholds struct {
 }
 ```
 
+`Step` (`memory/step.go`, aliased as `agent.Step`) is one ReAct iteration: the model's thought, reasoning and action, the tool's observation, and the bookkeeping the window stamps or reads (`ResponseGroup`, `IsUntrusted`, `CacheHash`, `Images`, `MutationEpoch`). `Pending` marks a step whose tool call was **interrupted** by a cooperative pause while in flight: the host had already received the thought/reasoning/action and records them with `Observation` empty, so it can substitute the real observation on resume instead of discarding the model's decision. The field is additive and wire-compatible (`json:"pending,omitempty"` — a payload written without it decodes as not-pending). `AddStep` and `SeedSteps` treat a pending step like any other, which is exactly why a consumer that rebuilds a prompt from a history containing one must substitute its observation first: `buildToolMsg` renders an empty observation as `(no output)`, a false claim about an interrupted call.
+
 ## Flow
 
 ```
@@ -82,6 +84,7 @@ When `InjectionDefenseEnabled` is `true`, tool outputs from untrusted sources (f
 - The eviction and pruning boundaries advance only at cohort boundaries (`HistoryMutation.CohortSize`; `<= 1` = legacy per-step): between boundaries consecutive `BuildPrompt` calls keep the shared prefix byte-stable (only new steps are appended), and each boundary moves exactly one cohort of K steps together.
 - Every prefix-invalidating history rewrite — an eviction/pruning boundary move between builds, or a `Compact` freeze — bumps the mutation epoch (`ContextWindow.mutationEpoch`, stamped onto each `Step.MutationEpoch` at `AddStep`/`SeedSteps`). `BuildPrompt` renders a step's `ThinkingBlocks` only while its epoch matches the current one: a replayed Anthropic thinking block's signature is bound to the exact prefix it was generated against, so pre-mutation blocks are stripped from the replay ("strip the thinking blocks from the edited turn on"), and `Compact` additionally strips every block the strategies carried into the frozen prefix. `SeedSteps` re-baselines the boundary snapshot without counting the wholesale replacement as a mutation — a faithful resume keeps its seeded blocks valid.
 - Entire response groups are protected if any step in the group is protected (prevents malformed assistant/tool message pairs).
+- A `Pending` step is a checkpoint record, not a renderable turn: a consumer seeding or building a prompt from a history that contains one substitutes its observation first, because the window itself renders the empty observation as `(no output)`.
 - Each step/subagent has its own `ContextManager` (no sharing between parallel steps).
 - `SeedSteps` wholesale-replaces the step history: it clears compaction state and recalculates the token-tracker delta for the batch, so fill accounting stays correct until the next `CorrectTokenCount`.
 - A non-empty pending user interjection remains the final prompt message across repeated builds and is cleared only by explicit `ConsumePendingUserInterjection` after successful delivery.
