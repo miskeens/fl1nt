@@ -419,6 +419,47 @@ func TestShellPathLikeTarget(t *testing.T) {
 	}
 }
 
+// TestShellResolveTarget pins the target resolver's host independence: every
+// (target, base) pair must resolve to the same string on a POSIX and on a
+// Windows analyzer host, or the verdict — and the refusal prose that names
+// the path — would vary with the CI host. The relative-anchor branch is the
+// one that regressed: anchored with filepath.Join, the POSIX base "/ws" came
+// out as "\ws\.aiignore" on Windows, a spelling the slash-shaped .aiignore
+// rule tables do not match — an excluded `cat < .env` passed, and every
+// .aiignore mutation refusal named a back-slashed path.
+func TestShellResolveTarget(t *testing.T) {
+	cases := []struct {
+		target, base string
+		want         string
+		ok           bool
+	}{
+		// Absolute targets resolve without a base, in their own shape.
+		{"/ws/.aiignore", "", "/ws/.aiignore", true},
+		{"/ws/./x/../.env", "", "/ws/.env", true},
+		{`C:\ws\.aiignore`, "", `C:\ws\.aiignore`, true},
+		{`\\server\share\.aiignore`, "", `\\server\share\.aiignore`, true},
+		// Relative under a POSIX base stays forward-slashed on every host.
+		{".aiignore", "/ws", "/ws/.aiignore", true},
+		{"nested/.aiignore", "/ws", "/ws/nested/.aiignore", true},
+		{"./x/../.env", "/ws", "/ws/.env", true},
+		// Relative under a Windows base is back-slashed on every host, whichever
+		// way the base itself is spelled.
+		{".aiignore", `C:\ws`, `C:\ws\.aiignore`, true},
+		{".aiignore", `C:/ws`, `C:\ws\.aiignore`, true},
+		{`nested\.aiignore`, `C:\ws`, `C:\ws\nested\.aiignore`, true},
+		{".aiignore", `\\server\share`, `\\server\share\.aiignore`, true},
+		{".aiignore", `//server/share`, `\\server\share\.aiignore`, true},
+		// An unanchored relative target is unresolvable.
+		{".aiignore", "", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := shellResolveTarget(tc.target, tc.base)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("shellResolveTarget(%q, %q) = (%q, %v), want (%q, %v)", tc.target, tc.base, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
 // TestShellIsSystemOrRawDevicePath pins the C3 target classifier. The
 // classifier is dialect-aware: a forward-slash "/windows/x" is an ordinary
 // POSIX path under bash but the OS tree under PowerShell (where "/" is also a

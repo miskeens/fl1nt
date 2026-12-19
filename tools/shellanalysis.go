@@ -1171,8 +1171,11 @@ func shellIsSedScript(t string) bool {
 // Absolute POSIX and Windows forms are cleaned as-is — with the slash (not
 // filepath) cleaner for POSIX forms, so "/root" stays "/root" on a Windows
 // host too (filepath.Clean would rewrite it to "\root"); relative targets
-// are anchored to base (the working directory). Unanchored relative targets
-// with an empty base are unresolvable (ok=false) and skipped by containment.
+// are anchored to base (the working directory) in the base's OWN separator
+// style ([shellAnchorRelative]), never the analyzer host's, so the same
+// (base, target) pair resolves to the same string on every host. Unanchored
+// relative targets with an empty base are unresolvable (ok=false) and skipped
+// by containment.
 func shellResolveTarget(target, base string) (string, bool) {
 	switch {
 	case shellIsWindowsAbsPath(target):
@@ -1182,10 +1185,52 @@ func shellResolveTarget(target, base string) (string, bool) {
 	case filepath.IsAbs(target):
 		return filepath.Clean(target), true
 	case base != "":
-		return filepath.Join(base, target), true
+		return shellAnchorRelative(base, target), true
 	default:
 		return "", false
 	}
+}
+
+// shellAnchorRelative anchors a relative effect target to base with the
+// separator style of base itself, not of the host running the analyzer: a
+// slash-shaped base ("/ws") yields "/ws/.aiignore" and a Windows-shaped one
+// ("C:\ws", "C:/ws", "\\server\share") "C:\ws\.aiignore", identically on
+// POSIX and on Windows. filepath.Join is deliberately not used — on a Windows
+// host it rewrites the POSIX base to "\ws\.aiignore", a spelling that
+// slash-shaped rule tables (the .aiignore checker's) do not match, so an
+// excluded read passed unnoticed and a refusal's prose named a path the
+// model never spelled. Separator normalisation is explicit rather than
+// filepath.ToSlash (a no-op on POSIX), so "." and ".." segments of a
+// Windows-shaped base are cleaned on every host alike. A UNC head keeps its
+// leading double separator, which path.Join's cleaning would otherwise
+// collapse. A backslash in the target is read as a separator under either
+// base style: a POSIX host would otherwise keep it as a literal byte and
+// resolve the same target differently from a Windows one.
+func shellAnchorRelative(base, target string) string {
+	slashBase := shellToSlash(base)
+	joined := path.Join(slashBase, shellToSlash(target))
+	if strings.HasPrefix(slashBase, "//") {
+		joined = "/" + joined
+	}
+	if shellIsWindowsShaped(base) {
+		return strings.ReplaceAll(joined, "/", `\`)
+	}
+	return joined
+}
+
+// shellToSlash respells every backslash in s as "/" on every host (unlike
+// filepath.ToSlash, which is a no-op where "\" is not the separator), so a
+// Windows-shaped path can be cleaned with the slash cleaner.
+func shellToSlash(s string) string {
+	return strings.ReplaceAll(s, `\`, "/")
+}
+
+// shellIsWindowsShaped reports whether a path is spelled in the Windows
+// style — a drive-letter or UNC absolute, a backslash anywhere, or a UNC head
+// written as "//" — as opposed to the POSIX style, where "/" is the only
+// separator.
+func shellIsWindowsShaped(s string) bool {
+	return shellIsWindowsAbsPath(s) || strings.Contains(s, `\`) || strings.HasPrefix(s, `//`)
 }
 
 // isASCIILetter reports whether b is an ASCII letter: the drive run of a
