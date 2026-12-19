@@ -3,10 +3,154 @@ package builtins
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/v0lka/fl1nt/tools"
 )
+
+// ---------------------------------------------------------------------------
+// .aiignore access boundary (ADR-022 D3)
+// ---------------------------------------------------------------------------
+
+// aiIgnoreFileName is the ignore file whose rules form the agent's ACCESS
+// boundary. Its sibling .gitignore is discovery-only and never an access
+// rule: a .gitignored path passes every judge below untouched, and so does a
+// write to .gitignore itself.
+const aiIgnoreFileName = ".aiignore"
+
+// aiIgnoredPathOutcome builds the Deny outcome for a target excluded by an
+// .aiignore rule. The registry turns a Deny into a flat, policy-independent
+// refusal (no confirmation), so Severity is informational only; it is hard
+// because the boundary is a fired access control. The prose names the refused
+// path and the rule SOURCE — the resolver reports a verdict, not the matching
+// line — and the registry appends the typed code.
+func aiIgnoredPathOutcome(absPath string) tools.JudgeOutcome {
+	return tools.JudgeOutcome{
+		Deny:       true,
+		Reason:     "path is excluded by an " + aiIgnoreFileName + " rule (agent access boundary): " + absPath,
+		Severity:   tools.JudgeSeverityHard,
+		ReasonCode: tools.ReasonCodeAIIgnoredPath,
+	}
+}
+
+// aiIgnoreMutationOutcome builds the Deny outcome for a mutating call whose
+// target IS an .aiignore file: the boundary's own rules are not model-mutable,
+// otherwise the model could delete or rewrite the very rules that exclude it.
+func aiIgnoreMutationOutcome(absPath string) tools.JudgeOutcome {
+	return tools.JudgeOutcome{
+		Deny:       true,
+		Reason:     "refusing to modify " + aiIgnoreFileName + " — the agent access boundary's own rules are not model-mutable: " + absPath,
+		Severity:   tools.JudgeSeverityHard,
+		ReasonCode: tools.ReasonCodeAIIgnoreMutation,
+	}
+}
+
+// isAIIgnoreFile reports whether absPath names an .aiignore file at any depth.
+// The base-name comparison follows the session's case-sensitivity flag
+// ([tools.CaseInsensitivePathsFrom]): on a case-insensitive filesystem
+// ".AIIGNORE" IS the ignore file and is refused; on a case-sensitive one it
+// is an unrelated dotfile and passes.
+func isAIIgnoreFile(ctx context.Context, absPath string) bool {
+	base := filepath.Base(absPath)
+	if tools.CaseInsensitivePathsFrom(ctx) {
+		return strings.EqualFold(base, aiIgnoreFileName)
+	}
+	return base == aiIgnoreFileName
+}
+
+// aiIgnoreBoundaryActive reports whether the .aiignore boundary is in force
+// for this session: it is exactly when the host attached an ignore checker.
+// Without one there are no .aiignore rules at all — nothing is denied, not
+// even a write to a file named .aiignore (which would be inert) — so a host
+// that never wired the checker keeps its pre-boundary behaviour byte for byte.
+func aiIgnoreBoundaryActive(ctx context.Context) bool {
+	return tools.IgnoreCheckerFrom(ctx) != nil
+}
+
+// aiIgnored reports whether absPath crosses the .aiignore access boundary.
+// The verdict is the context checker's IgnoredByAIIgnore — the .aiignore
+// layer ALONE, so a .gitignore rule never trips it and a "!" in any other
+// layer never lifts it. A nil checker (none attached) means no .aiignore
+// rules exist: nothing is denied and the tools keep their pre-boundary
+// behaviour. isDir selects directory-only patterns ("secrets/") for the leaf;
+// an excluded ancestor directory decides for everything beneath it whatever
+// isDir says.
+func aiIgnored(ctx context.Context, absPath string, isDir bool) bool {
+	checker := tools.IgnoreCheckerFrom(ctx)
+	if checker == nil {
+		return false
+	}
+	return checker.IgnoredByAIIgnore(absPath, isDir)
+}
+
+// pathIsDir reports whether absPath is an existing directory (false for a
+// missing or non-directory path), so a read-side judge can evaluate
+// directory-only .aiignore patterns for a leaf whose kind the tool does not
+// fix in advance (glob/ripgrep search a directory, read_file a file).
+func pathIsDir(absPath string) bool {
+	info, err := os.Stat(absPath)
+	return err == nil && info.IsDir()
+}
+
+// judgeAIIgnoreRead is the read-side boundary: when any spelling of the
+// target is .aiignore-excluded the call is DENIED (ai_ignored_path). It runs
+// BEFORE the containment check, which would otherwise auto-allow an in-root
+// path. spellings are the target's absolute locations — the path as resolved
+// by the caller and, when different, its symlink-resolved location — so
+// neither an alias pointing into an excluded tree nor an excluded alias
+// pointing out of one is read through.
+func judgeAIIgnoreRead(ctx context.Context, isDir bool, spellings ...string) (tools.JudgeOutcome, bool) {
+	for _, spelling := range spellings {
+		if aiIgnored(ctx, spelling, isDir) {
+			return aiIgnoredPathOutcome(spelling), true
+		}
+	}
+	return tools.JudgeOutcome{}, false
+}
+
+// aiIgnoreMutationSpelled is the mutation gate on the path AS SPELLED, before
+// any symlink resolution: write_file and edit_file resolve a final-component
+// symlink and write THROUGH it (edit rewrites the target; write renames over
+// the resolved target), so a link NAMED ".aiignore" whose target lies
+// elsewhere would let the model rewrite the ignore rules via that target.
+// The NAME is what must be refused. Returns the Deny outcome
+// (ai_ignore_mutation) when the spelling's final component is .aiignore.
+func aiIgnoreMutationSpelled(ctx context.Context, spelled string) (tools.JudgeOutcome, bool) {
+	if !aiIgnoreBoundaryActive(ctx) || spelled == "" {
+		return tools.JudgeOutcome{}, false
+	}
+	// Only the final component matters, and it is invariant under lexical
+	// cleaning (a ".." or "." tail is folded away, never renamed).
+	cleaned := filepath.Clean(spelled)
+	if !isAIIgnoreFile(ctx, cleaned) {
+		return tools.JudgeOutcome{}, false
+	}
+	return aiIgnoreMutationOutcome(cleaned), true
+}
+
+// judgeAIIgnoreWrite is the write-side boundary on a RESOLVED target: the
+// mutation gate first (a symlink whose TARGET is an .aiignore file — edit_file
+// writes through it, write_file renames over it), then the excluded-target
+// deny. isDir is the calling tool's notion of the target (a directory for
+// create_directory/delete_directory, a file otherwise) so a not-yet-existing
+// target still evaluates directory-only patterns correctly; when the target
+// EXISTS its real kind wins, so an existing excluded directory is refused by
+// every mutating tool alike, and a directory-only rule ("drafts/") never
+// matches a same-named FILE target (git's own semantics).
+func judgeAIIgnoreWrite(ctx context.Context, absPath string, isDir bool) (tools.JudgeOutcome, bool) {
+	if !aiIgnoreBoundaryActive(ctx) {
+		return tools.JudgeOutcome{}, false
+	}
+	if isAIIgnoreFile(ctx, absPath) {
+		return aiIgnoreMutationOutcome(absPath), true
+	}
+	if aiIgnored(ctx, absPath, isDir || pathIsDir(absPath)) {
+		return aiIgnoredPathOutcome(absPath), true
+	}
+	return tools.JudgeOutcome{}, false
+}
 
 // softOutcome wraps an (allowed, reason) pair from a containment check into a
 // JudgeOutcome with soft severity and the passed reason code: path-locality
@@ -34,6 +178,14 @@ func hardOutcome(allowed bool, reason string, code tools.JudgeReasonCode) tools.
 // user confirmation. Returns an allowed outcome if permitted, or a denied
 // outcome with an explanatory reason to defer to the confirmation flow.
 //
+// .aiignore boundary: the resolved target is refused outright (Deny, never an
+// escalation) when it is an .aiignore file (ai_ignore_mutation) or is excluded
+// by an .aiignore rule (ai_ignored_path), BEFORE the git-internal guard and
+// the containment check run — a Deny is the stronger outcome, and an in-root
+// path would otherwise auto-approve. targetIsDir is the calling tool's notion
+// of the target (true for create_directory), so directory-only patterns apply
+// to a directory that does not exist yet.
+//
 // Git-internal guard: a target whose resolved path contains a ".git" path
 // component (case-insensitively) at or below the workspace root or any
 // additional allowed root escalates as a HARD reason
@@ -44,7 +196,7 @@ func hardOutcome(allowed bool, reason string, code tools.JudgeReasonCode) tools.
 // control's severity contract and covers every mutating file tool that routes
 // through this judge (write_file, edit_file, delete_file, create_directory,
 // delete_directory).
-func judgeWriteInSessionRoots(ctx context.Context, path string) tools.JudgeOutcome {
+func judgeWriteInSessionRoots(ctx context.Context, path string, targetIsDir bool) tools.JudgeOutcome {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		// Cannot determine path — fail closed and escalate to confirmation
@@ -60,6 +212,11 @@ func judgeWriteInSessionRoots(ctx context.Context, path string) tools.JudgeOutco
 		if resolvedParent, parentErr := filepath.EvalSymlinks(parentDir); parentErr == nil {
 			absPath = filepath.Join(resolvedParent, filepath.Base(absPath))
 		}
+	}
+
+	// .aiignore access boundary — a flat refusal, ahead of every escalation.
+	if outcome, denied := judgeAIIgnoreWrite(ctx, absPath, targetIsDir); denied {
+		return outcome
 	}
 
 	// Hard git-internal guard: fires on the fully resolved path so a symlink
@@ -87,7 +244,12 @@ func judgeWriteInSessionRoots(ctx context.Context, path string) tools.JudgeOutco
 // through the link, so only confirming users reach the unlink — which then
 // removes just the link. A dangling link is judged by its longest existing
 // prefix (its parent), so it is auto-approved like any other in-root path.
-func judgeWriteInSessionRootsUnresolved(ctx context.Context, path string) tools.JudgeOutcome {
+//
+// .aiignore boundary: identical to judgeWriteInSessionRoots, evaluated on the
+// path as spelled in its final component — so a link NAMED ".aiignore" is a
+// mutation (removing it removes the ignore file), and an excluded target is
+// refused, both as a Deny ahead of the git guard and the containment check.
+func judgeWriteInSessionRootsUnresolved(ctx context.Context, path string, targetIsDir bool) tools.JudgeOutcome {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return hardOutcome(false, "cannot determine target path", tools.ReasonCodeUnassessablePath)
@@ -95,6 +257,11 @@ func judgeWriteInSessionRootsUnresolved(ctx context.Context, path string) tools.
 	absPath = filepath.Clean(absPath)
 	if resolvedParent, parentErr := filepath.EvalSymlinks(filepath.Clean(filepath.Dir(absPath))); parentErr == nil {
 		absPath = filepath.Join(resolvedParent, filepath.Base(absPath))
+	}
+
+	// .aiignore access boundary — a flat refusal, ahead of every escalation.
+	if outcome, denied := judgeAIIgnoreWrite(ctx, absPath, targetIsDir); denied {
+		return outcome
 	}
 
 	if isPathInGitDir(ctx, absPath) {
@@ -119,6 +286,13 @@ func judgeWriteInSessionRootsUnresolved(ctx context.Context, path string) tools.
 //
 // Returns an allowed outcome to auto-execute, or a denied outcome to escalate
 // to user confirmation.
+//
+// .aiignore boundary: the target — both the spelling handed in and, when
+// different, its symlink-resolved location — is refused outright (Deny,
+// ai_ignored_path, never an escalation) when an .aiignore rule excludes it,
+// BEFORE the containment check, which would otherwise auto-allow an in-root
+// path. The leaf's kind comes from the filesystem so directory-only patterns
+// apply to a directory target (list_directory, a glob/ripgrep search root).
 func judgeReadInSessionRootsForPath(ctx context.Context, resolvedPath string) tools.JudgeOutcome {
 	absPath, err := filepath.Abs(resolvedPath)
 	if err != nil {
@@ -126,7 +300,8 @@ func judgeReadInSessionRootsForPath(ctx context.Context, resolvedPath string) to
 		// Unassessable input is hard (see hardOutcome).
 		return hardOutcome(false, "cannot determine target path", tools.ReasonCodeUnassessablePath)
 	}
-	absPath = filepath.Clean(absPath)
+	spelled := filepath.Clean(absPath)
+	absPath = spelled
 	if evaled, evalErr := filepath.EvalSymlinks(absPath); evalErr == nil {
 		absPath = evaled
 	} else {
@@ -134,6 +309,11 @@ func judgeReadInSessionRootsForPath(ctx context.Context, resolvedPath string) to
 		if resolvedParent, parentErr := filepath.EvalSymlinks(parentDir); parentErr == nil {
 			absPath = filepath.Join(resolvedParent, filepath.Base(absPath))
 		}
+	}
+
+	// .aiignore access boundary — a flat refusal, ahead of the containment check.
+	if outcome, denied := judgeAIIgnoreRead(ctx, pathIsDir(absPath), spelled, absPath); denied {
+		return outcome
 	}
 
 	if isPathInSessionRoots(ctx, absPath) {

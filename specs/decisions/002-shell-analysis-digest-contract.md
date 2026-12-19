@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted — amended by [ADR-022](./022-lazy-ignore-resolution-and-aiignore-access-boundary.md) (`.aiignore` access boundary, criterion C11): the digest gains the additive criterion C11, whose two codes (`ai_ignored_path`, `ai_ignore_mutation`) are recorded in the existing `criteria` array exactly like every other fired criterion; no field is gained, lost or reshaped, and the signature keeps its `sig1` component set (the new codes are values of the existing `crit=` component), so the schema tag stays `fl1nt-shell-analysis/v1` — a consumer that ignores unknown codes parses the digest unchanged, and the tag is bumped only when a field changes shape. C11's distinct outcome (a `Deny`, which the registry turns into a flat refusal rather than an escalation) is carried by the analysis outcome, never by the digest.
 
 ## Context
 

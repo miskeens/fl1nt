@@ -752,7 +752,7 @@ func TestJudgeReasonCode_Vocabulary(t *testing.T) {
 		ReasonCodeSymlinkEscape:         "symlink_escape",
 		ReasonCodeSymlinkSuspicious:     "symlink_suspicious",
 		ReasonCodeGitInternal:           "git_internal_path",
-		// The flowsh shell-analysis criteria (C1–C10) and the fail-closed
+		// The flowsh shell-analysis criteria (C1–C11) and the fail-closed
 		// analysis-unavailable reason: published cross-repo contract codes
 		// serialized into confirmations and read by non-Go hosts.
 		ReasonCodeCommandExfilFlow:               "command_exfil_flow",
@@ -765,8 +765,12 @@ func TestJudgeReasonCode_Vocabulary(t *testing.T) {
 		ReasonCodeCredentialAccess:               "credential_access",
 		ReasonCodeCommandExecOutsideRoots:        "command_exec_outside_roots",
 		ReasonCodeCommandAnalysisUnavailable:     "command_analysis_unavailable",
+		// The .aiignore access boundary: fired only on a Deny outcome, which
+		// the registry turns into a flat refusal before any confirmation.
+		ReasonCodeAIIgnoredPath:    "ai_ignored_path",
+		ReasonCodeAIIgnoreMutation: "ai_ignore_mutation",
 	}
-	const wantPublished = 20
+	const wantPublished = 22
 	if len(published) != wantPublished {
 		t.Fatalf("vocabulary size = %d, want %d — update this pin when publishing or retiring a code", len(published), wantPublished)
 	}

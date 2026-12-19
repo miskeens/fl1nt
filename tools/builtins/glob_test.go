@@ -314,6 +314,12 @@ func (c *cancelOnFirstIgnore) Ignored(string, bool) bool {
 	return false
 }
 
+// IgnoredByAIIgnore answers the access-boundary query without cancelling: the
+// fake models a mid-walk cancellation on the DISCOVERY query, and the judge's
+// pre-policy boundary check must not consume the single cancellation before
+// the walk starts.
+func (c *cancelOnFirstIgnore) IgnoredByAIIgnore(string, bool) bool { return false }
+
 // TestGlobTool_SymlinkLoopTerminates is the regression repro for the FS-walk
 // runaway that hung `glob`. A root containing a self-referential symlink
 // (`self -> .`) and a second root containing a symlink to the filesystem root

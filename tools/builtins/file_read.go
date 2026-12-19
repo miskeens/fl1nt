@@ -66,8 +66,11 @@ type ReadFileInput struct {
 	EndLine   int    `json:"end_line"`
 }
 
-// Judge checks whether the read targets a path inside the session roots.
-// Reads outside workspace/temp require user confirmation.
+// Judge refuses a path excluded by .aiignore outright (a Deny the registry
+// turns into a flat refusal — no confirmation can lift it), then checks
+// whether the read targets a path inside the session roots. Reads outside
+// workspace/temp require user confirmation. A .gitignored path is not an
+// access concern and passes to the containment check like any other.
 func (t *ReadFileTool) Judge(ctx context.Context, input json.RawMessage) tools.JudgeOutcome {
 	return judgeReadInSessionRoots(ctx, input)
 }

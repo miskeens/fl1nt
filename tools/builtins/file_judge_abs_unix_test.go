@@ -32,7 +32,7 @@ func TestJudgeWriteInSessionRoots_UnresolvablePathFailsClosed(t *testing.T) {
 		t.Skipf("platform still resolves the deleted working directory (%s); cannot exercise the filepath.Abs failure branch", wd)
 	}
 
-	outcome := judgeWriteInSessionRoots(context.Background(), "relative/out.txt")
+	outcome := judgeWriteInSessionRoots(context.Background(), "relative/out.txt", false)
 	if outcome.Allow {
 		t.Fatal("expected unresolvable target path to be denied (fail closed)")
 	}

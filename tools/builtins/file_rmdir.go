@@ -54,11 +54,14 @@ type DeleteDirectoryInput struct {
 	Recursive bool   `json:"recursive"`
 }
 
-// Judge uses session roots check for write operations. Like delete_file, the
-// judge evaluates the path as spelled in its final component (no symlink
-// resolution of the target): delete_directory unlinks the path itself, POSIX
-// rm -rf style, so a link is judged — and later removed — as the link, never
-// as the tree it points to.
+// Judge refuses a target excluded by .aiignore — or an .aiignore file itself
+// (a link named ".aiignore" included) — outright, then applies the
+// session-roots check for write operations. Like delete_file, the judge
+// evaluates the path as spelled in its final component (no symlink resolution
+// of the target): delete_directory unlinks the path itself, POSIX rm -rf
+// style, so a link is judged — and later removed — as the link, never as the
+// tree it points to. The target is a directory, so directory-only .aiignore
+// patterns apply.
 func (t *DeleteDirectoryTool) Judge(ctx context.Context, input json.RawMessage) tools.JudgeOutcome {
 	var params DeleteDirectoryInput
 	if err := json.Unmarshal(input, &params); err != nil {
@@ -68,7 +71,7 @@ func (t *DeleteDirectoryTool) Judge(ctx context.Context, input json.RawMessage) 
 	if err := validateResolvedPath(params.Path); err != nil {
 		return softOutcome(false, err.Error(), tools.ReasonCodeOutsideSessionRoots)
 	}
-	return judgeWriteInSessionRootsUnresolved(ctx, params.Path)
+	return judgeWriteInSessionRootsUnresolved(ctx, params.Path, true)
 }
 
 // Execute deletes a directory. If recursive is true, it removes all contents.

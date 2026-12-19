@@ -16,10 +16,14 @@ import (
 // Schema (ValidateToolInput, fail-open; disable via
 // SetInputValidationEnabled(false)), then applies fail-closed security
 // policy enforcement based on each tool's DefaultPolicy() (or a per-tool
-// override set via SetPolicyOverride):
+// override set via SetPolicyOverride). Before the policy decides, a tool
+// implementing ToolJudger is judged exactly once: a Deny outcome refuses the
+// call outright with a zero-class error result regardless of the policy (no
+// confirmation can lift it); any other outcome leaves the policy to decide:
 //   - PolicyAlwaysAllow: executes directly. If the tool implements ToolJudger
 //     and the judge flags the call, it is escalated to user confirmation.
-//   - PolicyAlwaysDeny: the call is rejected.
+//   - PolicyAlwaysDeny: the call is rejected (the judge is not consulted —
+//     the refusal stands on policy alone).
 //   - PolicyUserConfirm: the configured ConfirmFunc is consulted. If no
 //     ConfirmFunc is set, the call is DENIED (fail-closed) — mutating tools
 //     never execute silently without an explicit confirmation channel or an
@@ -301,13 +305,34 @@ func (r *ToolRegistry) Execute(ctx context.Context, name string, input json.RawM
 		policy = tool.DefaultPolicy()
 	}
 
-	switch policy {
-	case PolicyAlwaysDeny:
+	if policy == PolicyAlwaysDeny {
 		return ToolResult{
 			Content: fmt.Sprintf("tool %q blocked by security policy", name),
 			IsError: true,
 		}, nil
+	}
 
+	// Tool-local safety judge, consulted exactly once and BEFORE the policy
+	// switch so its verdict is policy-independent: a Deny is a flat refusal
+	// (zero-class error result — no confirmation request, no execution, no
+	// advisory judge) under `allow`, under `user_confirm` and under any host
+	// override alike, because the `.aiignore` access boundary is the user's
+	// configuration, not a call a confirmation can approve. Anything short
+	// of a Deny leaves the policy to decide exactly as it would without a
+	// judge; the outcome is reused on the always-allow escalation path below
+	// and never re-derived. (The always-deny policy returned above: the call
+	// is already refused by policy, and a judge — which may do real work,
+	// e.g. a DNS lookup for SSRF — is not run for it, as before.)
+	judged, hasJudged := JudgeOutcome{}, false
+	if judger, ok := tool.(ToolJudger); ok {
+		judged = judger.Judge(ctx, input)
+		hasJudged = true
+		if judged.Deny {
+			return judgeDenyResult(name, judged), nil
+		}
+	}
+
+	switch policy {
 	case PolicyUserConfirm:
 		return r.confirmAndExecute(ctx, tool, name, input, JudgeOutcome{Severity: JudgeSeverityHard})
 
@@ -315,10 +340,8 @@ func (r *ToolRegistry) Execute(ctx context.Context, name string, input json.RawM
 		// Tool-specific safety judge: when an always-allowed tool implements
 		// ToolJudger and flags the call, escalate to user confirmation
 		// (which fail-closes to deny if no ConfirmFunc is configured).
-		if judger, ok := tool.(ToolJudger); ok {
-			if outcome := judger.Judge(ctx, input); !outcome.Allow && outcome.Reason != "" {
-				return r.confirmAndExecute(ctx, tool, name, input, outcome)
-			}
+		if hasJudged && !judged.Allow && judged.Reason != "" {
+			return r.confirmAndExecute(ctx, tool, name, input, judged)
 		}
 		return tool.Execute(ctx, input)
 
@@ -329,6 +352,25 @@ func (r *ToolRegistry) Execute(ctx context.Context, name string, input json.RawM
 		// of falling through to unguarded execution.
 		return r.confirmAndExecute(ctx, tool, name, input, JudgeOutcome{Severity: JudgeSeverityHard})
 	}
+}
+
+// judgeDenyResult renders a judge's policy-independent refusal as a zero-class
+// error result (ErrorResult — the policy-refusal class: the call was
+// well-formed, the security layer refused it; never invalid_call, since no
+// reshaped argument would make the call acceptable). The content names the
+// tool, the judge's reason (which names the refused path and the rule behind
+// it) and the typed reason code, so the model and hosts reading results can
+// classify the refusal. A Deny that arrives without a reason is still refused
+// — fail-closed — with a generic message.
+func judgeDenyResult(name string, outcome JudgeOutcome) ToolResult {
+	reason := outcome.Reason
+	if reason == "" {
+		reason = "refused by the tool's safety judge"
+	}
+	if outcome.ReasonCode != "" {
+		return ErrorResult("tool %q refused: %s [%s]", name, reason, outcome.ReasonCode)
+	}
+	return ErrorResult("tool %q refused: %s", name, reason)
 }
 
 // ValidateInput checks raw input against a tool's declared input schema

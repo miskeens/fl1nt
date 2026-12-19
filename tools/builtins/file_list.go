@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -16,7 +17,7 @@ import (
 const toolListDirectoryDescription = `Purpose: list the immediate contents of one directory — each entry's name, type (file or dir) and size in bytes. Non-recursive.
 Use when: exploring an unfamiliar tree, verifying a path exists, or deciding which file to open next. For recursive name-pattern search use glob; for content search use ripgrep; once you know the exact file, open it with read_file.
 Inputs: path (absolute or workspace-relative directory) — required; there is no default directory.
-Outputs: one line per entry with name, type and size; an error if the path is missing or not a directory.
+Outputs: one line per entry with name, type and size; an entry excluded by an .aiignore rule carries a trailing [ai-ignored] marker (it exists but the agent's file tools cannot open it — ask the user rather than trying); an error if the path is missing or not a directory, or if the directory itself is .aiignore-excluded.
 Example: list src/ to see the packages before reading any file.
 Anti-example: an empty {} call is invalid — there is no default directory, path must be given; not for finding files by pattern across subtrees (glob '**' does that); not for searching inside files (ripgrep).`
 
@@ -73,18 +74,28 @@ type ListDirectoryInput struct {
 	Path string `json:"path"`
 }
 
-// Judge checks whether the list targets a path inside the session roots.
+// Judge refuses a directory excluded by .aiignore outright (a Deny the
+// registry turns into a flat refusal — no confirmation can lift it), then
+// checks whether the list targets a path inside the session roots.
 // Directories outside workspace/temp require user confirmation.
 func (t *ListDirectoryTool) Judge(ctx context.Context, input json.RawMessage) tools.JudgeOutcome {
 	return judgeReadInSessionRoots(ctx, input)
 }
 
+// aiIgnoredMarker is appended (as a fourth tab-separated column) to every
+// entry of a listing that an .aiignore rule excludes: the model learns the
+// entry exists but is off-limits, instead of discovering it through a refusal
+// on the next read. Only the .aiignore layer marks — a .gitignored entry is
+// listed unchanged, since .gitignore is discovery-only, never an access rule.
+const aiIgnoredMarker = "[ai-ignored]"
+
 // listEntry is one rendered directory entry: the fields the tool reports per
 // line, collected while streaming so the directory read can stop at the cap.
 type listEntry struct {
-	name string
-	kind string
-	size int64
+	name      string
+	kind      string
+	size      int64
+	aiIgnored bool
 }
 
 // Execute lists the contents of a directory. The listing is bounded: entries
@@ -104,6 +115,14 @@ func (t *ListDirectoryTool) Execute(ctx context.Context, input json.RawMessage) 
 	params.Path = resolvePath(ctx, params.Path)
 	if err := validateResolvedPath(params.Path); err != nil {
 		return tools.ToolResult{Content: err.Error(), IsError: true}, nil //nolint:nilerr // error embedded in ToolResult by design
+	}
+
+	// .aiignore access boundary. The registry's judge already refuses an
+	// excluded directory before Execute runs; the check is repeated here so a
+	// caller invoking the tool directly (bypassing the registry) cannot list
+	// it either — same reason code, same zero-class refusal.
+	if outcome, denied := judgeAIIgnoreRead(ctx, true, params.Path); denied {
+		return tools.ErrorResult("%s [%s]", outcome.Reason, outcome.ReasonCode), nil
 	}
 
 	maxEntries := t.maxEntries
@@ -148,7 +167,12 @@ func (t *ListDirectoryTool) Execute(ctx context.Context, input json.RawMessage) 
 			if entry.IsDir() {
 				kind = "dir"
 			}
-			entries = append(entries, listEntry{name: entry.Name(), kind: kind, size: info.Size()})
+			entries = append(entries, listEntry{
+				name:      entry.Name(),
+				kind:      kind,
+				size:      info.Size(),
+				aiIgnored: aiIgnored(ctx, filepath.Join(params.Path, entry.Name()), entry.IsDir()),
+			})
 		}
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) {
@@ -169,6 +193,9 @@ func (t *ListDirectoryTool) Execute(ctx context.Context, input json.RawMessage) 
 	var sb strings.Builder
 	for _, entry := range entries {
 		line := fmt.Sprintf("%s\t%s\t%d\n", entry.name, entry.kind, entry.size)
+		if entry.aiIgnored {
+			line = fmt.Sprintf("%s\t%s\t%d\t%s\n", entry.name, entry.kind, entry.size, aiIgnoredMarker)
+		}
 		if sb.Len()+len(line) > maxBytes {
 			truncated = true
 			break

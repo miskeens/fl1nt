@@ -1,14 +1,27 @@
-// Package ignore is a multi-root ignore resolver that loads .gitignore and
-// .aiignore files (at the root and in every nested directory) for each root
-// and answers whether an arbitrary path is ignored by the patterns of the root
-// that contains it.
+// Package ignore is a multi-root ignore resolver that answers whether a path
+// is ignored by the .gitignore and .aiignore files of the root that contains
+// it. Resolution is lazy and git-style: constructing a resolver touches only
+// the root (canonicalization plus a filesystem case probe), and a query loads
+// the ignore files of the directories on the path's ancestor chain — the root,
+// every intermediate directory, and the directory holding the path — and
+// caches them per directory. Nothing is walked: a root with an unreadable or
+// enormous subtree builds in constant time, and an edit to a directory's
+// ignore file is seen by the next query once that directory's cache entry is
+// invalidated or its TTL elapses.
+//
+// Matching follows git's order. A deeper directory's file takes precedence
+// over a shallower one, the last matching rule inside a file decides, and a
+// '!' rule re-includes what an earlier rule excluded — except inside an
+// excluded directory, which no rule can re-include (D1). Each origin is its
+// own layer: .gitignore rules (and Options.ExtraPatterns, origin "config")
+// never override an .aiignore exclusion and vice versa. Ignored is the union
+// of the layers; IgnoredByAIIgnore is the .aiignore layer alone — a hard deny
+// a caller layers on top of git's own .gitignore verdict, which honours the
+// global gitignore and negation that this resolver does not.
 //
 // It is a pure algorithmic building block: it performs no hidden-dotfile or
 // binary-file filtering. Those universal guards are caller-side concerns that
 // layer on top of this resolver.
-//
-// Negation patterns (lines beginning with '!') are intentionally unsupported —
-// they are silently skipped, matching the behaviour this resolver replaces.
 //
 // NewResolver honours both ignore files by default. NewResolverWithOptions
 // narrows the honoured file set to a subset of the two and/or layers extra
@@ -18,6 +31,7 @@ package ignore
 
 import (
 	"bufio"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -25,7 +39,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/v0lka/fl1nt/pathutil"
@@ -36,7 +53,7 @@ import (
 // knows. aiIgnoreFile augments .gitignore with project-specific AI
 // exclusions; patterns sourced from it are tracked so callers can query
 // .aiignore-only verdicts separately from .gitignore ones (git itself honours
-// .gitignore, including negation, that the resolver does not).
+// .gitignore, including the global excludes, that the resolver does not).
 const (
 	gitIgnoreFile = ".gitignore"
 	aiIgnoreFile  = ".aiignore"
@@ -57,11 +74,11 @@ var ignoreFileNames = map[string]bool{
 }
 
 // Ignore-file read limits. Ignore files are attacker-controlled content (a
-// planted .gitignore can be arbitrarily large) and the resolver reads every
-// such file beneath its root, so both per-file and whole-load totals are
-// bounded. Exceeding any limit fails the build instead of silently applying a
-// truncated, partial rule set: a partially loaded resolver could leak paths the
-// ignore files intended to exclude (fail-closed).
+// planted .gitignore can be arbitrarily large), so each file's read is
+// bounded. Exceeding a limit fails that file's layer closed — queries under
+// its directory are reported ignored — instead of silently applying a
+// truncated, partial rule set, which could leak paths the file meant to
+// exclude.
 const (
 	// maxIgnoreLineBytes bounds a single line (the bufio.Scanner buffer); a
 	// longer line fails the scan rather than allocating without bound.
@@ -70,34 +87,83 @@ const (
 	maxIgnoreFileBytes = 1 << 20 // 1 MiB
 	// maxIgnoreFileRules bounds the compiled rules one ignore file may add.
 	maxIgnoreFileRules = 10_000
-	// maxIgnoreTotalBytes bounds the bytes scanned across one load walk.
-	maxIgnoreTotalBytes = 8 << 20 // 8 MiB
-	// maxIgnoreTotalRules bounds the compiled rules across one load walk.
-	maxIgnoreTotalRules = 100_000
 )
 
-// ignoreLoadBudget tracks the aggregate bytes and rules consumed by one
-// Resolver.load walk so the whole-load limits can be enforced across files.
-type ignoreLoadBudget struct {
-	bytes int
-	rules int
-}
+// Per-resolver cache bounds. The rule cache is keyed by directory and evicted
+// least-recently-used, so a query over a tree of any size costs memory
+// proportional to the directories it actually touched (bounded here), never
+// to the tree. A single directory's entry is never evicted in favour of an
+// empty cache: the per-file caps already bound it (two files, 10 000 rules
+// each) well below the rule budget.
+const (
+	// defaultCacheTTL is how long a directory's cached rules are served
+	// without a stat. After it elapses, the next query re-stats the directory
+	// and its ignore files and reloads only what changed.
+	defaultCacheTTL = time.Second
+	// defaultMaxCachedDirs bounds the number of directory entries.
+	defaultMaxCachedDirs = 4096
+	// defaultMaxCachedRules bounds the compiled rules held across entries.
+	defaultMaxCachedRules = 50_000
+)
 
 // pattern is a single compiled ignore rule. glob is a doublestar-compatible
-// pattern expressed relative to the resolver root. dirOnly marks rules that
-// originated from a trailing-slash form and therefore match directories only.
-// origin records the rule's source (".gitignore", ".aiignore", or "config"
-// for Options.ExtraPatterns), enabling .aiignore-only queries.
+// pattern expressed relative to the directory of the file the rule came from.
+// dirOnly marks rules that originated from a trailing-slash form and therefore
+// match directories only. negate marks '!' rules, which re-include what an
+// earlier rule excluded. origin records the rule's source (".gitignore",
+// ".aiignore", or "config" for Options.ExtraPatterns), enabling the
+// .aiignore-only query.
 type pattern struct {
 	glob    string
 	dirOnly bool
+	negate  bool
 	origin  string
 }
 
-// Resolver is the ignore resolver for a single root directory. It walks the
-// root once at construction, collecting every .gitignore and .aiignore file
-// (root plus nested directories) and compiling their patterns into globs
-// anchored relative to the root.
+// fileStamp is the stat identity of one ignore file: the evidence a later
+// validation compares against. ok is false when no regular file was present
+// (absent, or a FIFO/socket/device/directory that is skipped rather than
+// read), in which case the other fields are zero.
+type fileStamp struct {
+	ok    bool
+	mtime time.Time
+	size  int64
+}
+
+func (s fileStamp) sameAs(other fileStamp) bool {
+	return s.ok == other.ok && s.size == other.size && s.mtime.Equal(other.mtime)
+}
+
+// dirEntry is the cached resolution of one directory: the compiled rules of
+// its ignore files (every honoured origin, in file order), the per-origin
+// load failures that fail queries closed, and the stat evidence (directory
+// mtime plus each ignore file's mtime/size) a TTL-expired validation compares
+// against. An entry is immutable once published; only stamp (the validation
+// clock) and elem (the LRU position) change, under the resolver's mutex.
+type dirEntry struct {
+	dir   string
+	rules []pattern
+	// failed records, per origin, why that origin's file could not be read
+	// (cap exceeded, I/O error). A query for that origin under this directory
+	// fails closed; the other origins are unaffected.
+	failed map[string]error
+	// stamps records, per honoured file name, the stat evidence at load time.
+	stamps map[string]fileStamp
+	dirMod time.Time
+	stamp  time.Time
+	nRules int
+	elem   *list.Element
+}
+
+// noRules is the shared entry for directories whose ignore files are never
+// consulted (a .git directory below the root). It carries no rules and no
+// failures and is never cached or mutated.
+var noRules = &dirEntry{}
+
+// Resolver is the ignore resolver for a single root directory. It resolves
+// lazily: construction canonicalizes the root and probes its filesystem's
+// case sensitivity, and each query loads the ignore files of the directories
+// on the path's ancestor chain, caching them per directory.
 //
 // caseInsensitive records whether the root's filesystem folds letter case
 // (macOS APFS / Windows NTFS). It is obtained via
@@ -107,44 +173,63 @@ type pattern struct {
 // the containment variant used by RootFor / RootFor in Multi, so containment
 // matches the filesystem's actual case-sensitivity rather than a hardcoded
 // assumption.
+//
+// A Resolver is safe for concurrent use: the cache is mutex-guarded, and
+// directory loads run outside the mutex so a slow read never serializes
+// unrelated queries.
 type Resolver struct {
 	root            string
-	patterns        []pattern
 	caseInsensitive bool
 	// ignoreFiles is the honoured ignore-file name set for this resolver
-	// (the package default unless Options.IgnoreFiles narrows it). load
-	// consults it instead of the package map.
+	// (the package default unless Options.IgnoreFiles narrows it).
 	ignoreFiles map[string]bool
+	// fileNames is ignoreFiles in deterministic (sorted) order: the order
+	// rules are appended in within a directory entry and the order stamps
+	// are validated in.
+	fileNames []string
+	// layers lists every origin a full Ignored query evaluates: the config
+	// origin plus each honoured file name.
+	layers []string
+	// extra holds the Options.ExtraPatterns rules, root-scoped and immutable.
+	extra []pattern
+
+	mu          sync.Mutex
+	cache       map[string]*dirEntry
+	lru         list.List
+	cachedRules int
+	// gen counts invalidations. A directory load that began before an
+	// invalidation and finishes after it is served to its own query but not
+	// cached, so the invalidation is never lost to the load/insert race.
+	gen uint64
+
+	ttl      time.Duration
+	maxDirs  int
+	maxRules int
+	// clock is the cache's time source; tests inject a virtual clock so TTL
+	// expiry is exercised without sleeping.
+	clock func() time.Time
 }
 
-// NewResolver walks root once, collecting and compiling every ignore file
-// found beneath it. root may be absolute or relative; it is canonicalized to
-// an absolute, symlink-resolved form so that ignore queries work regardless of
-// the path form callers supply. Root resolution uses pathutil's
-// longest-existing-prefix resolution (rather than a strict EvalSymlinks on the
-// whole path) so a root that does not fully exist yet still loads cleanly.
-// A failure to resolve, read, or walk returns a wrapping error.
+// NewResolver builds the ignore resolver for root. root may be absolute or
+// relative; it is canonicalized to an absolute, symlink-resolved form so that
+// ignore queries work regardless of the path form callers supply. Root
+// resolution uses pathutil's longest-existing-prefix resolution (rather than
+// a strict EvalSymlinks on the whole path) so a root that does not fully
+// exist yet still builds cleanly. Only the root is touched: no file beneath
+// it is read or walked, so an unreadable or enormous subtree cannot fail or
+// slow construction. A failure to resolve the root returns a wrapping error.
 //
-// It is NewResolverContext over context.Background(): the walk cannot be
-// abandoned. Callers that build resolvers on goroutines a shutdown must join
-// should prefer NewResolverContext.
+// It is NewResolverContext over context.Background().
 func NewResolver(root string) (*Resolver, error) {
 	return NewResolverContext(context.Background(), root)
 }
 
-// NewResolverContext is NewResolver with cooperative cancellation: the walk
-// checks ctx on every directory entry and, once it is done, abandons the rest
-// of the tree and returns a nil Resolver with an error wrapping ctx's error
-// (detect via errors.Is(err, context.Canceled)). A nil ctx means
-// context.Background.
-//
-// It exists because the walk cost is unbounded: a root with hundreds of
-// thousands of entries (a Go module cache, a monorepo vendor tree) takes
-// minutes to walk, and a caller that joins such a walk on shutdown would
-// otherwise stay quiescing for its whole join budget with no way to shorten
-// it. With the context, the joiner cancels first and the walk returns at the
-// next entry. The partial result is discarded — a cancelled build never
-// publishes a half-collected resolver.
+// NewResolverContext is NewResolver with a context that is checked once, up
+// front: a context that is already done fails the build with an error
+// wrapping its error (detect via errors.Is(err, context.Canceled)). A nil ctx
+// means context.Background. Construction no longer walks the tree, so there
+// is nothing for a cancellation to interrupt after that check; the
+// constructor is kept so existing callers build unchanged.
 func NewResolverContext(ctx context.Context, root string) (*Resolver, error) {
 	return NewResolverWithOptionsContext(ctx, root, Options{})
 }
@@ -153,10 +238,10 @@ func NewResolverContext(ctx context.Context, root string) (*Resolver, error) {
 // Options is exactly NewResolver: both ignore files honoured, no extra
 // patterns.
 type Options struct {
-	// IgnoreFiles restricts which ignore file names the load walk honours.
-	// nil (the zero value) means both .gitignore and .aiignore, matching
-	// NewResolver. A non-nil slice is the exact honoured set: each entry must
-	// be ".gitignore" or ".aiignore" (anything else fails the build with an
+	// IgnoreFiles restricts which ignore file names are honoured. nil (the
+	// zero value) means both .gitignore and .aiignore, matching NewResolver.
+	// A non-nil slice is the exact honoured set: each entry must be
+	// ".gitignore" or ".aiignore" (anything else fails the build with an
 	// error, so a typo cannot silently disable an ignore file), and an empty
 	// non-nil slice honours no ignore file at all, leaving only
 	// ExtraPatterns in effect.
@@ -166,28 +251,27 @@ type Options struct {
 	// honoured ignore files contribute. They are scoped as if written in a
 	// root ignore file: a leading slash (or an internal slash) anchors the
 	// pattern to the root, a bare name matches at any depth, and a trailing
-	// slash marks it directory-only. Blank lines, comments, and negation
-	// lines are skipped exactly as in an ignore file. Compiled patterns carry
-	// the origin "config", so they are excluded from the .aiignore-scoped
-	// query (IgnoredByAIIgnore) like .gitignore-sourced rules.
+	// slash marks it directory-only. Blank lines and comments are skipped
+	// exactly as in an ignore file, and a '!' line re-includes what an earlier
+	// ExtraPatterns line excluded (the lines form one layer; they never
+	// override a .gitignore or .aiignore rule). Compiled patterns carry the
+	// origin "config", so they are excluded from the .aiignore-scoped query
+	// (IgnoredByAIIgnore) like .gitignore-sourced rules.
 	ExtraPatterns []string
 }
 
 // NewResolverWithOptions is NewResolver honouring opts: a narrowed ignore-file
 // set (Options.IgnoreFiles) and/or extra root-scoped patterns
 // (Options.ExtraPatterns) layered on top of the honoured files. It is the
-// context.Background form, like NewResolver; callers that build resolvers on
-// goroutines a shutdown must join should prefer NewResolverWithOptionsContext.
+// context.Background form, like NewResolver.
 func NewResolverWithOptions(root string, opts Options) (*Resolver, error) {
 	return NewResolverWithOptionsContext(context.Background(), root, opts)
 }
 
-// NewResolverWithOptionsContext is NewResolverWithOptions with cooperative
-// cancellation, mirroring NewResolverContext: once ctx is done the walk
-// abandons the rest of the tree and returns a nil Resolver with an error
-// wrapping ctx's error (detect via errors.Is(err, context.Canceled)). A nil
-// ctx means context.Background. Options are validated before any filesystem
-// access, so an invalid Options fails fast without touching the root.
+// NewResolverWithOptionsContext is NewResolverWithOptions with the one-time
+// context check of NewResolverContext. A nil ctx means context.Background.
+// Options are validated before any filesystem access, so an invalid Options
+// fails fast without touching the root.
 func NewResolverWithOptionsContext(ctx context.Context, root string, opts Options) (*Resolver, error) {
 	files, err := resolveIgnoreFiles(opts.IgnoreFiles)
 	if err != nil {
@@ -195,6 +279,9 @@ func NewResolverWithOptionsContext(ctx context.Context, root string, opts Option
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, fmt.Errorf("ignore: build root %q cancelled: %w", root, cerr)
 	}
 	absRoot, err := filepath.Abs(filepath.Clean(root))
 	if err != nil {
@@ -218,20 +305,27 @@ func NewResolverWithOptionsContext(ctx context.Context, root string, opts Option
 	if err != nil {
 		return nil, fmt.Errorf("ignore: resolve root %q: %w", root, err)
 	}
-	r := &Resolver{
+	fileNames := make([]string, 0, len(files))
+	for name := range files {
+		fileNames = append(fileNames, name)
+	}
+	slices.Sort(fileNames)
+	layers := make([]string, 0, len(fileNames)+1)
+	layers = append(layers, configOrigin)
+	layers = append(layers, fileNames...)
+	return &Resolver{
 		root:            absRoot,
 		caseInsensitive: pathutil.DetectCaseInsensitive(absRoot),
 		ignoreFiles:     files,
-	}
-	// Extra patterns are compiled before the walk begins so that load-time
-	// directory pruning sees them: a directory matched by an extra pattern
-	// is pruned exactly like one matched by a root ignore-file rule, and
-	// nested ignore files beneath it contribute nothing.
-	r.patterns = append(r.patterns, parsePatternLines(opts.ExtraPatterns, "", configOrigin)...)
-	if err := r.load(ctx); err != nil {
-		return nil, fmt.Errorf("ignore: load root %q: %w", absRoot, err)
-	}
-	return r, nil
+		fileNames:       fileNames,
+		layers:          layers,
+		extra:           parsePatternLines(opts.ExtraPatterns, "", configOrigin),
+		cache:           make(map[string]*dirEntry),
+		ttl:             defaultCacheTTL,
+		maxDirs:         defaultMaxCachedDirs,
+		maxRules:        defaultMaxCachedRules,
+		clock:           time.Now,
+	}, nil
 }
 
 // resolveIgnoreFiles maps Options.IgnoreFiles to the honoured set of ignore
@@ -258,40 +352,74 @@ func (r *Resolver) Root() string {
 	return r.root
 }
 
-// Match reports whether relPath (relative to the resolver root, slash or
-// OS separators accepted) is ignored by any compiled rule.
-//
-// isDir indicates whether the path itself is a directory. To honour directory
-// semantics correctly, Match also considers every ancestor directory of
-// relPath as a directory: if any ancestor is ignored, the path is ignored too
-// (the standard gitignore "once a directory is ignored, so are its contents"
-// behaviour).
-func (r *Resolver) Match(relPath string, isDir bool) bool {
-	return r.match(relPath, isDir, "")
+// Invalidate forgets every cached directory resolution. The next query under
+// any directory reloads its ignore files. Call it after an external change
+// that the stat-based TTL validation cannot see (or must not wait for).
+func (r *Resolver) Invalidate() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gen++
+	r.cache = make(map[string]*dirEntry)
+	r.lru.Init()
+	r.cachedRules = 0
 }
 
-// match is the ancestor-walking core shared by Match (all origins) and the
-// origin-scoped queries. origin == "" considers every pattern; a non-empty
-// origin restricts matching to patterns sourced from that ignore file, so a
-// directory ignored only by .gitignore does not cause its contents to be
-// reported as .aiignore-ignored.
-func (r *Resolver) match(relPath string, isDir bool, origin string) bool {
-	relPath = filepath.ToSlash(filepath.Clean(relPath))
-	// The root itself, an empty path, or a path escaping the root cannot be
-	// ignored by a rule.
-	if relPath == "" || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, "../") {
+// InvalidateDir forgets the cached resolution of one directory (an absolute
+// path), so an edit to its .gitignore/.aiignore is visible to the next query
+// immediately instead of after the TTL. Only that directory's entry is
+// dropped: ignore files apply to their own directory, so other directories'
+// entries stay valid. abs is matched after cleaning and best-effort symlink
+// resolution (and, on a case-insensitive root, case-insensitively), so either
+// path form a query uses can name the entry.
+func (r *Resolver) InvalidateDir(abs string) {
+	if abs == "" {
+		return
+	}
+	clean := filepath.Clean(abs)
+	keys := []string{clean}
+	if resolved := pathutil.ResolveExistingPrefix(clean); resolved != clean {
+		keys = append(keys, resolved)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gen++
+	for _, key := range keys {
+		r.removeLocked(key)
+	}
+	if r.caseInsensitive {
+		for key := range r.cache {
+			if strings.EqualFold(key, clean) {
+				r.removeLocked(key)
+			}
+		}
+	}
+}
+
+// Match reports whether relPath (relative to the resolver root, slash or
+// OS separators accepted) is ignored by any honoured rule: a .gitignore, an
+// .aiignore, or an Options.ExtraPatterns rule.
+//
+// isDir indicates whether the path itself is a directory. Directory
+// semantics are honoured throughout: a directory-only rule matches only when
+// the candidate is a directory, and if any ancestor directory of relPath is
+// ignored, the path is ignored too (the standard gitignore "once a directory
+// is ignored, so are its contents" rule — and, per D1, no rule beneath that
+// ancestor re-includes it).
+//
+// The ignore files of every directory on the ancestor chain are loaded
+// lazily and cached (see Resolver). A directory whose ignore files cannot be
+// loaded — an unreadable directory, a file over its byte or rule cap — fails
+// the query closed: the path is reported ignored. The root itself, an empty
+// path, and a path escaping the root are never ignored.
+func (r *Resolver) Match(relPath string, isDir bool) bool {
+	rel := normalizeRel(relPath)
+	if rel == "" {
 		return false
 	}
-	segments := strings.Split(relPath, "/")
-	cum := ""
-	for i, seg := range segments {
-		if cum == "" {
-			cum = seg
-		} else {
-			cum = cum + "/" + seg
-		}
-		segIsDir := i < len(segments)-1 || isDir
-		if r.matchOne(cum, segIsDir, origin) {
+	segs := strings.Split(rel, "/")
+	levels := r.chain(segs)
+	for _, origin := range r.layers {
+		if layerIgnored(levels, segs, isDir, origin, r.extra) {
 			return true
 		}
 	}
@@ -311,6 +439,8 @@ func (r *Resolver) match(relPath string, isDir bool, origin string) bool {
 // existing prefix cannot be inspected (permission denied, I/O error, symlink
 // loop) is reported as IGNORED — fail closed, since it may sit inside an
 // ignored subtree and "not ignored" would silently disable every rule for it.
+// The same applies when a directory on the path's chain cannot be resolved
+// (see Match).
 func (r *Resolver) Ignored(absPath string, isDir bool) bool {
 	if !filepath.IsAbs(absPath) {
 		// A relative spelling is not a LOCATION: it cannot be inside this
@@ -341,22 +471,18 @@ func (r *Resolver) Ignored(absPath string, isDir bool) bool {
 
 // IgnoredByAIIgnore reports whether absPath is ignored by rules sourced
 // exclusively from .aiignore files. Rules originating from .gitignore or from
-// Options.ExtraPatterns (origin "config") are excluded from this query. It is
-// intended for callers that already obtain a
-// .gitignore verdict from git itself (which honours negation and the global
-// gitignore that the resolver does not): layering only .aiignore rules on top
-// preserves git's un-ignore semantics instead of overriding them.
-//
-// Limitation: load() prunes any directory that is ignored (by either ignore
-// file), so a nested .aiignore beneath a .gitignore-only-ignored directory
-// (e.g. vendor/pkg/.aiignore when vendor/ is ignored only by .gitignore) is
-// never collected and thus cannot contribute rules. This is a false negative
-// that is safe for the OR-merge consumer: such paths are already covered by
-// git's own ignored verdict and never reach the .aiignore query.
+// Options.ExtraPatterns (origin "config") are excluded from this query — and
+// a '!' in either of those never re-includes an .aiignore exclusion, because
+// each origin is evaluated as its own layer. It is the hard-deny half of the
+// resolver: intended for callers that gate access (reads) on .aiignore while
+// taking the .gitignore verdict from git itself, which honours negation and
+// the global gitignore that the resolver does not.
 //
 // Like Ignored, absPath is canonicalized via strict longest-existing-prefix
 // symlink resolution, ancestor directories are considered with directory
-// semantics, and a path whose real location cannot be proven is reported as
+// semantics (an .aiignore-excluded ancestor ignores everything beneath it,
+// D1), and a path whose real location cannot be proven — or whose chain
+// crosses a directory whose ignore files cannot be loaded — is reported as
 // ignored (fail closed).
 func (r *Resolver) IgnoredByAIIgnore(absPath string, isDir bool) bool {
 	if !filepath.IsAbs(absPath) {
@@ -367,142 +493,324 @@ func (r *Resolver) IgnoredByAIIgnore(absPath string, isDir bool) bool {
 	resolved, err := pathutil.ResolveExistingPrefixStrict(absPath)
 	if err != nil {
 		// Fail closed, for the same reason as Ignored: an unresolvable path
-		// may be beneath a .aiignore-ignored directory.
+		// may be beneath an .aiignore-ignored directory.
 		return true
 	}
 	rel, err := filepath.Rel(r.root, resolved)
 	if err != nil {
 		return false
 	}
-	return r.match(rel, isDir, aiIgnoreFile)
+	if !r.ignoreFiles[aiIgnoreFile] {
+		// .aiignore is not honoured by this resolver: nothing can be
+		// .aiignore-ignored, and no directory needs loading.
+		return false
+	}
+	relPath := normalizeRel(rel)
+	if relPath == "" {
+		return false
+	}
+	segs := strings.Split(relPath, "/")
+	return layerIgnored(r.chain(segs), segs, isDir, aiIgnoreFile, nil)
 }
 
-// matchOne tests a single root-relative slash path (no ancestor walking)
-// against every compiled pattern. dirOnly rules are skipped when isDir is
-// false. When origin is non-empty, only patterns whose origin matches it are
-// considered; an empty origin considers all patterns.
-func (r *Resolver) matchOne(path string, isDir bool, origin string) bool {
-	for _, p := range r.patterns {
-		if origin != "" && p.origin != origin {
+// normalizeRel cleans a root-relative path to slash form and reports ""
+// for the spellings that can never be ignored: the root itself, an empty
+// path, and a path escaping the root (".." or a "../" prefix). An in-root
+// name that merely begins with two dots ("..foo") is kept.
+func normalizeRel(relPath string) string {
+	rel := filepath.ToSlash(filepath.Clean(relPath))
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return ""
+	}
+	return rel
+}
+
+// level is one directory on a query's ancestor chain: its cached rule entry,
+// or the error that made the directory undecidable (entry nil). Index i holds
+// the directory root/segs[:i], so a path's segments relative to it are
+// segs[i:].
+type level struct {
+	entry *dirEntry
+	err   error
+}
+
+// chain resolves the rule entries of every directory from the root (index 0)
+// down to the parent of segs (the last index), loading and caching each.
+func (r *Resolver) chain(segs []string) []level {
+	levels := make([]level, len(segs))
+	for i := range segs {
+		if slices.Contains(segs[:i], ".git") {
+			// A .git directory below the root never contributes rules: its
+			// ignore files are not honoured, and it is not even inspected.
+			levels[i] = level{entry: noRules}
 			continue
 		}
-		matched, err := doublestar.Match(p.glob, path)
-		if err != nil || !matched {
-			continue
+		e, err := r.rulesFor(joinSegments(r.root, segs[:i]))
+		levels[i] = level{entry: e, err: err}
+	}
+	return levels
+}
+
+// joinSegments joins a root and slash-free path segments with the OS
+// separator, without a separator inside any single argument.
+func joinSegments(root string, segs []string) string {
+	parts := make([]string, 0, len(segs)+1)
+	parts = append(parts, root)
+	parts = append(parts, segs...)
+	return filepath.Join(parts...)
+}
+
+// layerIgnored reports whether the path segs (relative to the root) with the
+// given directory flag is ignored by the rules of one origin across the
+// chain, in git's order. Every ancestor directory is decided first, from the
+// root down: once one is excluded, the path is excluded and no deeper rule
+// is consulted (D1 — a negation cannot re-include inside an excluded
+// directory). The path itself is then decided against the whole chain.
+func layerIgnored(levels []level, segs []string, isDir bool, origin string, extra []pattern) bool {
+	for i := 1; i < len(segs); i++ {
+		if verdict(levels[:i], segs[:i], true, origin, extra) {
+			return true
 		}
-		if p.dirOnly && !isDir {
-			continue
+	}
+	return verdict(levels, segs, isDir, origin, extra)
+}
+
+// verdict decides one candidate (segs, relative to the root; isDir) against
+// the rules of origin held by the directories in levels. It walks from the
+// deepest directory to the root and, inside each directory, from the last
+// rule to the first: the first match found is the last matching rule of the
+// deepest file that says anything, and it decides — a '!' rule reports "not
+// ignored". The extra (config) rules are the root directory's own.
+//
+// A level whose rules could not be loaded fails the verdict closed (true),
+// for the queried origin only: a directory whose .gitignore is unreadable
+// still answers .aiignore queries from its (readable) .aiignore.
+func verdict(levels []level, segs []string, isDir bool, origin string, extra []pattern) bool {
+	for j := len(levels) - 1; j >= 0; j-- {
+		lv := levels[j]
+		if lv.err != nil || lv.entry.failed[origin] != nil {
+			return true
 		}
-		return true
+		rel := strings.Join(segs[j:], "/")
+		if ignored, matched := lastMatch(lv.entry.rules, rel, isDir, origin); matched {
+			return ignored
+		}
+		if j == 0 {
+			if ignored, matched := lastMatch(extra, rel, isDir, origin); matched {
+				return ignored
+			}
+		}
 	}
 	return false
 }
 
-// load walks the root collecting patterns from every ignore file in the
-// resolver's honoured set (r.ignoreFiles; see Options.IgnoreFiles). It prunes
-// the walk for efficiency: the .git directory is always skipped (it is never
-// source we want to honour ignore files for, and it can be enormous), and any
-// directory that is itself ignored by the patterns collected so far is pruned
-// too — once a directory is ignored, ignore files beneath it are irrelevant.
-//
-// Only regular files are read: an ignore-named entry that is a FIFO, socket,
-// or device is skipped rather than opened, because a read-open of a FIFO
-// blocks until a writer appears and would hang the walk (see the guard in the
-// callback). Symlinks are followed to their target, matching os.Open.
-//
-// The walk is cooperatively cancellable via ctx: once ctx is done, the walk
-// abandons the rest of the tree and returns an error wrapping ctx's error.
-// The check happens on every entry, which is negligible next to the
-// readdir/stat work each entry already costs.
-func (r *Resolver) load(ctx context.Context) error {
-	budget := &ignoreLoadBudget{}
-	return filepath.WalkDir(r.root, func(path string, d fs.DirEntry, err error) error {
-		if cerr := ctx.Err(); cerr != nil {
-			return fmt.Errorf("ignore: walk of %q cancelled: %w", r.root, cerr)
+// lastMatch finds the last rule of origin that matches rel. dirOnly rules
+// are skipped when isDir is false. matched reports whether any rule matched;
+// ignored is that rule's verdict — false for a '!' rule.
+func lastMatch(rules []pattern, rel string, isDir bool, origin string) (ignored, matched bool) {
+	for i := len(rules) - 1; i >= 0; i-- {
+		p := rules[i]
+		if p.origin != origin || (p.dirOnly && !isDir) {
+			continue
 		}
+		ok, err := doublestar.Match(p.glob, rel)
+		if err != nil || !ok {
+			continue
+		}
+		return !p.negate, true
+	}
+	return false, false
+}
+
+// rulesFor returns the cached resolution of absDir, loading it on first use,
+// re-validating it by stat once its TTL has elapsed, and reloading only when
+// the stat evidence changed. A directory that cannot be inspected (other
+// than not existing) returns an error: the caller fails closed.
+func (r *Resolver) rulesFor(absDir string) (*dirEntry, error) {
+	now := r.clock()
+	r.mu.Lock()
+	cached, ok := r.cache[absDir]
+	if ok && now.Sub(cached.stamp) < r.ttl {
+		r.lru.MoveToFront(cached.elem)
+		r.mu.Unlock()
+		return cached, nil
+	}
+	gen := r.gen
+	r.mu.Unlock()
+
+	// Validation and loading run outside the mutex: a slow or cold read must
+	// not serialize unrelated queries. A load that races an invalidation is
+	// identified by gen and simply not cached.
+	var e *dirEntry
+	if ok && r.validate(cached) {
+		e = cached
+	} else {
+		loaded, err := r.loadDir(absDir)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if !d.IsDir() {
-			if !r.ignoreFiles[d.Name()] {
-				return nil
-			}
-			// Only regular files are read. A read-open (O_RDONLY) of a FIFO
-			// blocks until a writer appears, and of a socket/device can block
-			// too; the context check above runs only between entries, so it
-			// cannot interrupt a goroutine blocked inside the open(2) syscall.
-			// A single leftover FIFO named ".gitignore" beneath a root is
-			// therefore enough to hang the whole walk — and any shutdown join
-			// waiting on it — indefinitely. os.Stat follows a symlink (keeping
-			// the previous behaviour of reading a symlinked ignore file) and
-			// itself never blocks on a FIFO.
-			if info, statErr := os.Stat(path); statErr != nil || !info.Mode().IsRegular() {
-				return nil //nolint:nilerr // skip non-regular/unstattable entries; continue the walk
-			}
-			relDir, relErr := filepath.Rel(r.root, filepath.Dir(path))
-			if relErr != nil {
-				return nil //nolint:nilerr // skip ignore file whose dir is unresolvable; continue the walk
-			}
-			relDir = filepath.ToSlash(relDir)
-			if relDir == "." {
-				relDir = ""
-			}
-			pats, err := readIgnoreFile(ctx, path, relDir, d.Name(), budget)
-			if err != nil {
-				// A non-regular target swapped in after the os.Stat guard
-				// (the Stat→Open race) is skipped by safeio's fstat instead
-				// of erroring the whole walk, matching the guard's skip
-				// semantics.
-				if errors.Is(err, safeio.ErrNotRegular) {
-					return nil //nolint:nilerr // skip non-regular entry; continue the walk
-				}
-				return fmt.Errorf("read %s: %w", path, err)
-			}
-			r.patterns = append(r.patterns, pats...)
-			return nil
+		e = loaded
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.gen != gen {
+		return e, nil
+	}
+	e.stamp = now
+	r.putLocked(absDir, e)
+	return e, nil
+}
+
+// validate re-stats a cached entry's directory and ignore files and reports
+// whether the evidence still matches, in which case the compiled rules stay
+// valid without a reload. The ignore files' stamps are the complete evidence:
+// a new or removed ignore file, or a changed mtime or size, means "changed".
+// The directory's own mtime is refreshed but never compared — it moves every
+// time an unrelated sibling appears, which says nothing about the ignore
+// files. A directory that vanished or stopped being a directory is a change.
+func (r *Resolver) validate(e *dirEntry) bool {
+	info, err := os.Stat(e.dir)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) || !e.dirMod.IsZero() {
+			return false
 		}
-		// Directory pruning.
-		name := d.Name()
-		// Always skip .git: it is never meaningful source and can be huge.
-		if name == ".git" && path != r.root {
-			return fs.SkipDir
+	} else if !info.IsDir() {
+		return false
+	}
+	for _, name := range r.fileNames {
+		st, serr := statIgnoreFile(filepath.Join(e.dir, name))
+		if serr != nil || !st.sameAs(e.stamps[name]) {
+			return false
 		}
-		// Prune directories that are already ignored by the patterns gathered
-		// so far: ignore files beneath an ignored directory have no effect.
-		if path != r.root {
-			relDir, relErr := filepath.Rel(r.root, path)
-			if relErr == nil {
-				if r.Match(filepath.ToSlash(relDir), true) {
-					return fs.SkipDir
-				}
+	}
+	return true
+}
+
+// statIgnoreFile records the stat evidence of one ignore file. A missing
+// entry, and a non-regular entry (a FIFO, socket, device or directory named
+// like an ignore file, which is skipped rather than read), both stamp as
+// absent; any other stat failure is reported so the caller can fail closed.
+func statIgnoreFile(path string) (fileStamp, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fileStamp{}, nil
+		}
+		return fileStamp{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return fileStamp{}, nil
+	}
+	return fileStamp{ok: true, mtime: info.ModTime(), size: info.Size()}, nil
+}
+
+// loadDir resolves one directory: the compiled rules of its honoured ignore
+// files, the per-origin failures, and the stat evidence. A directory that
+// does not exist, or is not a directory, holds no rules and is no error —
+// there is nothing to read. An unreadable directory is an error. A file that
+// cannot be read (cap exceeded, I/O error) fails only its own origin.
+func (r *Resolver) loadDir(absDir string) (*dirEntry, error) {
+	e := &dirEntry{dir: absDir, stamps: make(map[string]fileStamp, len(r.fileNames))}
+	info, err := os.Stat(absDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return e, nil //nolint:nilerr // a missing directory holds no rules; only inspection failures are errors
+		}
+		return nil, fmt.Errorf("ignore: inspect directory %q: %w", absDir, err)
+	}
+	if !info.IsDir() {
+		return e, nil
+	}
+	e.dirMod = info.ModTime()
+	for _, name := range r.fileNames {
+		path := filepath.Join(absDir, name)
+		st, serr := statIgnoreFile(path)
+		if serr != nil {
+			e.setFailed(name, serr)
+			continue
+		}
+		e.stamps[name] = st
+		if !st.ok {
+			continue
+		}
+		pats, rerr := readIgnoreFile(path, "", name)
+		if rerr != nil {
+			if errors.Is(rerr, safeio.ErrNotRegular) {
+				// A non-regular file swapped in after the stat (the Stat→Open
+				// race) is skipped by safeio's fstat, like any other
+				// non-regular entry.
+				e.stamps[name] = fileStamp{}
+				continue
 			}
+			e.setFailed(name, rerr)
+			continue
 		}
-		return nil
-	})
+		e.rules = append(e.rules, pats...)
+	}
+	e.nRules = len(e.rules)
+	return e, nil
+}
+
+// setFailed records a load failure for the origin named by the ignore file.
+func (e *dirEntry) setFailed(origin string, err error) {
+	if e.failed == nil {
+		e.failed = make(map[string]error, 1)
+	}
+	e.failed[origin] = err
+}
+
+// putLocked publishes an entry under key, replacing any previous one, and
+// evicts least-recently-used entries until both cache bounds hold.
+func (r *Resolver) putLocked(key string, e *dirEntry) {
+	r.removeLocked(key)
+	e.dir = key
+	e.elem = r.lru.PushFront(key)
+	r.cache[key] = e
+	r.cachedRules += e.nRules
+	for len(r.cache) > r.maxDirs || r.cachedRules > r.maxRules {
+		oldest := r.lru.Back()
+		if oldest == nil || len(r.cache) <= 1 {
+			// A lone entry over the rule budget stays: evicting it would only
+			// make the next query reload it.
+			return
+		}
+		key, ok := oldest.Value.(string)
+		if !ok {
+			r.lru.Remove(oldest)
+			continue
+		}
+		r.removeLocked(key)
+	}
+}
+
+// removeLocked drops one cached entry and its rule accounting.
+func (r *Resolver) removeLocked(key string) {
+	e, ok := r.cache[key]
+	if !ok {
+		return
+	}
+	r.cachedRules -= e.nRules
+	delete(r.cache, key)
+	r.lru.Remove(e.elem)
 }
 
 // readIgnoreFile parses a single ignore file at absPath and compiles its
-// non-empty, non-comment, non-negation lines into patterns scoped to relDir
-// (the slash-relative directory containing the file, "" for the root). source
-// is the ignore file's base name (".gitignore" or ".aiignore"); it is stamped
-// onto each compiled pattern so callers can later query patterns by origin.
+// non-empty, non-comment lines into patterns scoped to relDir (the
+// slash-relative directory containing the file, "" for the resolver's lazy
+// per-directory loads). source is the ignore file's base name (".gitignore"
+// or ".aiignore"); it is stamped onto each compiled pattern so callers can
+// later query patterns by origin.
 //
-// Lines are compiled as they are scanned (never accumulated in memory), and ctx
-// is checked between lines so a large file is cancellable. The per-file and
-// whole-load byte and rule limits (the maxIgnore* constants) are enforced here;
-// exceeding any of them returns an error that fails the build rather than
-// silently returning a partial rule set. budget is the aggregate counter shared
-// across the files of one load walk.
-func readIgnoreFile(ctx context.Context, absPath, relDir, source string, budget *ignoreLoadBudget) ([]pattern, error) {
-	if cerr := ctx.Err(); cerr != nil {
-		return nil, fmt.Errorf("ignore: read %q cancelled: %w", absPath, cerr)
-	}
-
+// Lines are compiled as they are scanned (never accumulated in memory). The
+// per-file byte and rule limits (the maxIgnoreFile* constants) are enforced
+// here; exceeding either returns an error that fails this file's layer closed
+// rather than silently returning a partial rule set.
+func readIgnoreFile(absPath, relDir, source string) ([]pattern, error) {
 	// safeio.Open is O_NONBLOCK and fstat-checks the already-open descriptor,
 	// so a FIFO/socket/device at absPath is refused without blocking. Because
-	// the open itself is guarded, a FIFO swapped in after the walk's os.Stat
-	// guard (a Stat→Open TOCTOU) can no longer defeat the check: the open is
-	// now its own authority, not a second trust of the earlier Stat.
+	// the open itself is guarded, a FIFO swapped in after the caller's stat
+	// (a Stat→Open TOCTOU) can no longer defeat the check: the open is now its
+	// own authority, not a second trust of the earlier Stat.
 	f, err := safeio.Open(absPath)
 	if err != nil {
 		return nil, err
@@ -515,19 +823,12 @@ func readIgnoreFile(ctx context.Context, absPath, relDir, source string, budget 
 	// Allow generously long lines (gitignore patterns can be wide globs).
 	sc.Buffer(make([]byte, 64*1024), maxIgnoreLineBytes)
 	for sc.Scan() {
-		if cerr := ctx.Err(); cerr != nil {
-			return nil, fmt.Errorf("ignore: read %q cancelled: %w", absPath, cerr)
-		}
 		line := sc.Text()
 		// Count the line plus its newline so a file without a trailing newline
 		// is still bounded by its actual contents.
 		fileBytes += len(line) + 1
-		budget.bytes += len(line) + 1
 		if fileBytes > maxIgnoreFileBytes {
 			return nil, fmt.Errorf("ignore: file %q exceeds the %d-byte limit", absPath, maxIgnoreFileBytes)
-		}
-		if budget.bytes > maxIgnoreTotalBytes {
-			return nil, fmt.Errorf("ignore: total ignore-file input exceeds the %d-byte limit (at %q)", maxIgnoreTotalBytes, absPath)
 		}
 		p, ok := parsePatternLine(line, relDir, source)
 		if !ok {
@@ -537,10 +838,6 @@ func readIgnoreFile(ctx context.Context, absPath, relDir, source string, budget 
 		if len(pats) > maxIgnoreFileRules {
 			return nil, fmt.Errorf("ignore: file %q exceeds the %d-rule limit", absPath, maxIgnoreFileRules)
 		}
-		budget.rules++
-		if budget.rules > maxIgnoreTotalRules {
-			return nil, fmt.Errorf("ignore: total ignore-file rules exceed the %d-rule limit (at %q)", maxIgnoreTotalRules, absPath)
-		}
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
@@ -549,17 +846,19 @@ func readIgnoreFile(ctx context.Context, absPath, relDir, source string, budget 
 }
 
 // parsePatternLine normalizes one gitignore-style line and compiles it into a
-// pattern scoped to relDir with the given origin. ok is false when the line is
-// blank, a comment, a negation (unsupported and silently skipped), or compiles
-// to no glob.
+// pattern scoped to relDir with the given origin. ok is false when the line
+// is blank, a comment, or compiles to no glob. A leading '!' marks a negation
+// (the rest is compiled as usual); a leading "\!" is a literal '!' and not a
+// negation.
 func parsePatternLine(raw, relDir, origin string) (pattern, bool) {
 	line := strings.TrimSpace(raw)
 	if line == "" || strings.HasPrefix(line, "#") {
 		return pattern{}, false
 	}
-	// Negation patterns are unsupported and silently skipped.
+	negate := false
 	if strings.HasPrefix(line, "!") {
-		return pattern{}, false
+		negate = true
+		line = strings.TrimPrefix(line, "!")
 	}
 	// Strip unescaped trailing spaces (a simplification: escaped literal
 	// trailing spaces are not honoured, matching prior behaviour).
@@ -572,15 +871,16 @@ func parsePatternLine(raw, relDir, origin string) (pattern, bool) {
 		return pattern{}, false
 	}
 	p.origin = origin
+	p.negate = negate
 	return p, true
 }
 
 // parsePatternLines normalizes gitignore-style lines and compiles the
-// non-empty, non-comment, non-negation ones into patterns scoped to relDir
-// with the given origin. NewResolverWithOptionsContext feeds it
-// Options.ExtraPatterns with relDir "" (root scoping) and origin "config";
-// readIgnoreFile compiles ignore-file lines one at a time via parsePatternLine
-// as it scans, so a file is never accumulated in memory.
+// non-empty, non-comment ones into patterns scoped to relDir with the given
+// origin. NewResolverWithOptionsContext feeds it Options.ExtraPatterns with
+// relDir "" (root scoping) and origin "config"; readIgnoreFile compiles
+// ignore-file lines one at a time via parsePatternLine as it scans, so a file
+// is never accumulated in memory.
 func parsePatternLines(lines []string, relDir, origin string) []pattern {
 	var pats []pattern
 	for _, raw := range lines {
@@ -640,7 +940,9 @@ func analyze(line string) (anchored, dirOnly bool, core string) {
 }
 
 // Multi is the multi-root ignore resolver. It holds a Resolver per root and
-// answers ignore queries by delegating to whichever root contains the path.
+// answers ignore queries through the roots that contain the path: Ignored
+// delegates to the FIRST containing root, IgnoredByAIIgnore unions every
+// containing root (D2).
 type Multi struct {
 	resolvers []*Resolver
 	logger    *slog.Logger
@@ -666,7 +968,7 @@ func NewMulti(logger *slog.Logger, roots ...string) (*Multi, error) {
 }
 
 // NewMultiFromResolvers wraps pre-built resolvers into a Multi without
-// re-walking their roots. It is intended for callers that need per-root error
+// touching their roots. It is intended for callers that need per-root error
 // handling — building each Resolver individually and skipping (rather than
 // failing the whole workspace on) roots whose resolver could not be built
 // (e.g. a vanished or unreadable work directory) — instead of the
@@ -695,10 +997,16 @@ func (m *Multi) Resolvers() []*Resolver {
 	return out
 }
 
-// RootFor returns the Resolver whose root contains absPath, or nil when no
-// known root contains it. Containment is symlink-aware via pathutil and
-// respects each resolver's detected filesystem case-sensitivity: case-
-// insensitive roots (macOS APFS / Windows NTFS) fold letter case via
+// RootFor returns the FIRST Resolver whose root contains absPath, or nil when
+// no known root contains it — with overlapping roots (a workspace and a work
+// directory beneath it) the earlier root wins, and so does Ignored. The
+// winning resolver's ancestor chain still reaches a nested root's directory,
+// so that root's ignore files apply as ordinary nested files; what a later
+// root contributes beyond them — its own Options, narrowed file set or extra
+// patterns — is consulted only by IgnoredByAIIgnore, which unions every
+// containing root. Containment is symlink-aware via pathutil and respects
+// each resolver's detected filesystem case-sensitivity: case-insensitive
+// roots (macOS APFS / Windows NTFS) fold letter case via
 // [pathutil.IsWithinPathFold], case-sensitive roots (Linux ext4) use
 // [pathutil.IsWithinPath].
 func (m *Multi) RootFor(absPath string) *Resolver {
@@ -714,6 +1022,15 @@ func (m *Multi) RootFor(absPath string) *Resolver {
 // could not be proven and the caller must fail closed.
 func decidedOutside(err error) bool { return errors.Is(err, pathutil.ErrDifferentVolume) }
 
+// contains reports whether cand's root contains absPath, using the
+// case-sensitivity cand detected at construction.
+func contains(cand *Resolver, absPath string) (bool, error) {
+	if cand.caseInsensitive {
+		return pathutil.IsWithinPathFold(cand.root, absPath)
+	}
+	return pathutil.IsWithinPath(cand.root, absPath)
+}
+
 // rootFor is RootFor plus the information the ignore queries need to fail
 // closed: undecidable reports that at least one containment check errored
 // (the path's real location could not be proven), as opposed to the path
@@ -726,13 +1043,7 @@ func (m *Multi) rootFor(absPath string) (r *Resolver, undecidable bool) {
 		return nil, false
 	}
 	for _, cand := range m.resolvers {
-		var ok bool
-		var err error
-		if cand.caseInsensitive {
-			ok, err = pathutil.IsWithinPathFold(cand.root, absPath)
-		} else {
-			ok, err = pathutil.IsWithinPath(cand.root, absPath)
-		}
+		ok, err := contains(cand, absPath)
 		if err != nil {
 			// A volume mismatch is a DECIDED "outside": the two paths cannot
 			// nest (different Windows drives), so this root simply does not
@@ -758,11 +1069,17 @@ func (m *Multi) rootFor(absPath string) (r *Resolver, undecidable bool) {
 	return nil, undecidable
 }
 
-// Ignored reports whether absPath is ignored by the root that contains it.
-// A path outside every root is not ignored, mirroring the IgnoreChecker
-// contract; the exception is an UNDECIDABLE containment check (a path whose
-// real location could not be resolved), which returns true — fail closed,
-// exactly as Resolver.Ignored does for a single root.
+// Ignored reports whether absPath is ignored by the root that contains it —
+// the FIRST containing root, exactly the resolver RootFor returns. With
+// overlapping roots, that resolver's chain reaches the nested root's directory
+// (its ignore files apply as ordinary nested files), but the later root's own
+// configuration — its Options, narrowed file set or extra patterns — is not
+// consulted here; IgnoredByAIIgnore is the query that unions every containing
+// root (D2), because an access exclusion from any of them must hold. A path
+// outside every root is not ignored, mirroring the IgnoreChecker contract;
+// the exception is an UNDECIDABLE containment check (a path whose real
+// location could not be resolved), which returns true — fail closed, exactly
+// as Resolver.Ignored does for a single root.
 func (m *Multi) Ignored(absPath string, isDir bool) bool {
 	r, undecidable := m.rootFor(absPath)
 	if r == nil {
@@ -774,18 +1091,41 @@ func (m *Multi) Ignored(absPath string, isDir bool) bool {
 	return r.Ignored(absPath, isDir)
 }
 
-// IgnoredByAIIgnore reports whether absPath is ignored by .aiignore rules of
-// the root that contains it, mirroring Resolver.IgnoredByAIIgnore: a path
+// IgnoredByAIIgnore reports whether absPath is ignored by the .aiignore rules
+// of ANY root that contains it — the UNION over every containing root (D2),
+// mirroring the hard-deny role of Resolver.IgnoredByAIIgnore: with
+// overlapping roots, an .aiignore exclusion from the nested root counts even
+// when RootFor would delegate to the outer one, and vice versa. A path
 // outside every root is not ignored, while an undecidable containment check
 // returns true (fail closed). Use this for the multi-root case where a single
-// IgnoreChecker-like query over .aiignore-only verdicts is needed; the per-root
-// resolver is available via RootFor for finer control.
+// IgnoreChecker-like query over .aiignore-only verdicts is needed; the
+// per-root resolver is available via RootFor for finer control.
 func (m *Multi) IgnoredByAIIgnore(absPath string, isDir bool) bool {
-	r, undecidable := m.rootFor(absPath)
-	if r == nil {
-		return undecidable
+	if !filepath.IsAbs(absPath) {
+		// A relative spelling names no location — decided "outside", exactly as
+		// in Resolver.Ignored.
+		return false
 	}
-	return r.IgnoredByAIIgnore(absPath, isDir)
+	undecidable := false
+	for _, cand := range m.resolvers {
+		ok, err := contains(cand, absPath)
+		if err != nil {
+			if !decidedOutside(err) {
+				undecidable = true
+			}
+			if m.logger != nil {
+				m.logger.Debug("ignore: IgnoredByAIIgnore containment check failed, skipping resolver",
+					"root", cand.root, "path", absPath, "error", err)
+			}
+			continue
+		}
+		if ok && cand.IgnoredByAIIgnore(absPath, isDir) {
+			return true
+		}
+	}
+	// No containing root excludes the path. A containment check that could
+	// not decide might belong to a root whose .aiignore does: fail closed.
+	return undecidable
 }
 
 // IgnoreChecker is the abstraction tools depend on: given an absolute path and

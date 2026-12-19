@@ -102,12 +102,14 @@ type bashInput struct {
 //     matches blacklist pattern: ...". The blacklist is operator policy and
 //     always wins; the reason must never be weakened.
 //  2. Flowsh criteria — the host pre-computes the deterministic analysis
-//     ([tools.AnalyzeShellCommandForJudge]; criteria C1–C10 in
+//     ([tools.AnalyzeShellCommandForJudge]; criteria C1–C11 in
 //     tools/shellanalysis.go) and attaches it to ctx via
 //     [tools.WithShellAnalysis]; the Judge reads it through
 //     [tools.ShellJudgeOutcome] and returns its winning outcome verbatim
-//     (hard canonical C1–C5, hard non-canonical C6/C7/C10, soft C8/C9). The Judge
-//     never runs the analysis engine itself — no recomputation.
+//     (hard canonical C1–C5, hard non-canonical C6/C7/C10, soft C8/C9, and
+//     the .aiignore access boundary C11 as a Deny the registry refuses
+//     outright). The Judge never runs the analysis engine itself — no
+//     recomputation.
 //
 // The former static checks — unresolvable path tokens (hard) and shell-path
 // containment (soft) — were removed by explicit decision: tokens the static
@@ -116,7 +118,7 @@ type bashInput struct {
 // more precisely than token walking.
 //
 // When NOTHING is attached the Judge returns an empty outcome and defers to
-// the advisory judges — the deterministic floor (C1–C10) is then absent for
+// the advisory judges — the deterministic floor (C1–C11) is then absent for
 // this call, so a host that wants the shell escalations must attach the
 // analysis itself via [tools.WithShellAnalysis]. When the attached analysis
 // carries an ERROR (e.g. a knowledge-base load failure — logged), the Judge
@@ -126,6 +128,14 @@ func (t *BashExecTool) Judge(ctx context.Context, input json.RawMessage) tools.J
 	var params bashInput
 	if err := json.Unmarshal(input, &params); err != nil {
 		return tools.JudgeOutcome{} // Defer to LLM Judge on parse error
+	}
+
+	// The analysis runs first: a judge Deny (the .aiignore boundary, C11) is
+	// a refusal, not an escalation, so it outranks the blocklist — a listed
+	// command that also reads an excluded path is refused, never confirmed.
+	outcome := tools.ShellJudgeOutcome(ctx, "bash_exec")
+	if outcome.Deny {
+		return outcome
 	}
 
 	for i, re := range t.compiled {
@@ -138,7 +148,7 @@ func (t *BashExecTool) Judge(ctx context.Context, input json.RawMessage) tools.J
 		}
 	}
 
-	return tools.ShellJudgeOutcome(ctx, "bash_exec")
+	return outcome
 }
 
 // Execute runs the bash command and returns the result.

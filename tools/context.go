@@ -94,13 +94,25 @@ func AllowedRootsFrom(ctx context.Context) []string {
 }
 
 // IgnoreChecker reports whether an absolute path is ignored by the ignore
-// rules (.gitignore / .aiignore) of the root that contains it. It is satisfied
-// structurally by github.com/v0lka/fl1nt/ignore.Resolver and ignore.Multi, so
-// it is plumbed through tool context without the tools package taking a direct
-// dependency on the ignore package. Read-style tools (glob, ripgrep) consult
-// it to honour ignore rules for both the workspace and any work-directory root.
+// rules of the root that contains it, through two queries with different
+// roles (ADR-022 D3):
+//
+//   - Ignored is the DISCOVERY verdict — the union of the `.gitignore`,
+//     `.aiignore` and host-config layers. Read-style tools (glob, ripgrep)
+//     consult it to honour ignore rules for both the workspace and any
+//     work-directory root.
+//   - IgnoredByAIIgnore is the `.aiignore` layer alone — the ACCESS boundary.
+//     The structured file tools' judges consult it first and refuse the call
+//     outright when it reports true (tools.ReasonCodeAIIgnoredPath); a `!` in
+//     any other layer never re-includes an `.aiignore` exclusion, and a
+//     `.gitignore`d path never trips it.
+//
+// It is satisfied structurally by github.com/v0lka/fl1nt/ignore.Resolver and
+// ignore.Multi, so it is plumbed through tool context without the tools
+// package taking a direct dependency on the ignore package.
 type IgnoreChecker interface {
 	Ignored(absPath string, isDir bool) bool
+	IgnoredByAIIgnore(absPath string, isDir bool) bool
 }
 
 // ignoreCheckerKey is the context key for the session ignore checker.
@@ -116,7 +128,10 @@ func WithIgnoreChecker(ctx context.Context, checker IgnoreChecker) context.Conte
 
 // IgnoreCheckerFrom extracts the ignore checker from the context. Returns nil
 // when none is attached; callers MUST then skip ignore filtering and keep
-// their pre-ignore behaviour (graceful, no regression).
+// their pre-ignore behaviour (graceful, no regression). For the access
+// boundary this means a nil checker carries no `.aiignore` rules at all:
+// nothing is denied and the file tools behave exactly as before the boundary
+// existed.
 func IgnoreCheckerFrom(ctx context.Context) IgnoreChecker {
 	if v, ok := ctx.Value(ignoreCheckerKey{}).(IgnoreChecker); ok {
 		return v

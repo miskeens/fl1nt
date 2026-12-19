@@ -247,7 +247,7 @@ func assertWinner(t *testing.T, tc shellCorpusCase, got *ShellAnalysis) {
 	}
 }
 
-// TestAnalyzeShellCommandForJudge_PriorityOrder verifies the fixed C1–C10
+// TestAnalyzeShellCommandForJudge_PriorityOrder verifies the fixed C1–C11
 // ordering on inputs that fire several criteria at once: the digest lists the
 // fired criteria in priority order. (The winner is selected separately, by
 // severity then priority — see

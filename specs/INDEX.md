@@ -33,6 +33,7 @@
 | Path algorithms (symlink-aware containment, component splitting, case probing) | [domains/pathutil.md](domains/pathutil.md) |
 | Child-process containment (console suppression, process groups, tree kill, Job Objects) | [domains/sysproc.md](domains/sysproc.md) |
 | Ignore rules (.gitignore/.aiignore), glob & ripgrep filtering   | [domains/ignore.md](domains/ignore.md) |
+| Lazy ignore resolution (no root walk, per-directory cache), the `.aiignore` access boundary, discovery-only `.gitignore`, shell reads scope, overlapping roots, negation | [decisions/022-lazy-ignore-resolution-and-aiignore-access-boundary.md](decisions/022-lazy-ignore-resolution-and-aiignore-access-boundary.md), [domains/ignore.md](domains/ignore.md) |
 | UTF-8 string helpers (truncation, invisible content)            | [domains/strutil.md](domains/strutil.md) |
 | Append-safe compressed logging (gzip/zstd, xz rejected)         | [domains/appendcodec.md](domains/appendcodec.md) |
 | The consumer-agnostic boundary, dependency floor, `go.work` placement | [decisions/001-consumer-agnostic-boundary.md](decisions/001-consumer-agnostic-boundary.md) |
@@ -126,7 +127,10 @@ specs/
     ├── 016-truncated-by-token-limit-signal.md  advisory truncation signal beside StopReason
     ├── 017-webfetch-pinned-loopback-proxy-tunnels.md  pinned origin tunnels for SDK-configured loopback proxies
     ├── 018-mcp-go-v1-protocol-2026-07-28.md   mcp-go v1.8.0: dual-era wire, raw-path decoration, unwired elicitation
-    └── 019-mrtr-elicitation-raw-call-path.md  era-gated raw tools/call MRTR loop, host elicitation seam, SEP-2663 task execution
+    ├── 019-mrtr-elicitation-raw-call-path.md  era-gated raw tools/call MRTR loop, host elicitation seam, SEP-2663 task execution
+    ├── 020-dynamic-tool-list-refresh.md      live tool-list refresh via notifications/tools/list_changed
+    ├── 021-namelimit-climb-in-strict-resolve.md  ENAMETOOLONG climbs in strict prefix resolution
+    └── 022-lazy-ignore-resolution-and-aiignore-access-boundary.md  lazy git-style ignore resolution, the .aiignore access boundary, overlapping roots, negation
 ```
 
 ## Decisions
@@ -153,5 +157,6 @@ specs/
 | [020](decisions/020-dynamic-tool-list-refresh.md) | Live tool-list refresh via `notifications/tools/list_changed` | Per-connection refresh goroutine: a universal `OnNotification` sink plus the modern-era `subscriptions/listen` opt-in (legacy never sends it), a 500 ms trailing-edge debounce, the re-list under the handshake bound through the raw paging path, full-source-swap re-registration on real diffs only, non-fatal re-list failures, and a Close-join stop; the SEP-2549 TTL cache hints are a documented no-op |
 | [019](decisions/019-mrtr-elicitation-raw-call-path.md) | Era-gated raw `tools/call` with a manual MRTR elicitation loop and SEP-2663 task execution | The raw path runs only on modern-era connections with an elicitation seam or `TasksEnabled`; per-leg `callTimeout` budgets, form-only elicitation through the fl1nt-native host seam, capped questions, a clamped round-trip budget, verbatim `requestState` echo, clean refusals (url-mode, sampling, roots), and — with the extension declared — flat task results driven to terminal state by the local polling loop (`tasks/get`/`update`/`cancel`, `Mcp-Name` routing, `TaskTimeout`+TTL budget, cooperative cancellation, key-deduplicated elicitation via the same seam), while the client path stays byte-for-byte otherwise |
 | [021](decisions/021-namelimit-climb-in-strict-resolve.md) | Name-limit errors climb in strict resolve | `ENAMETOOLONG` (plus the Windows `ERROR_INVALID_NAME`/`ERROR_FILENAME_EXCED_RANGE` pair) is climbed like `ErrNotExist` — an over-long component cannot hold a directory entry, so strict-prefix resolution decides the tail instead of fail-closing host-dependently; `ENOTDIR`/`EINVAL` and permission/I/O failures are untouched |
+| [022](decisions/022-lazy-ignore-resolution-and-aiignore-access-boundary.md) | Lazy ignore resolution and the `.aiignore` access boundary | `NewResolver*` touches only the root (no walk); queries load and cache the ignore files of the ancestor chain per directory (stat-validated TTL, explicit invalidation, LRU-bounded). Matching follows git per origin — deeper file wins, last rule wins, `!` honours, an excluded ancestor cannot be re-included (D1). `.aiignore` is a hard access deny (`IgnoredByAIIgnore`, unioned over every containing root, D2); `.gitignore` is discovery-only and its negation never re-includes an access exclusion; `Multi.Ignored` keeps first-root delegation. The boundary covers shell reads the analysis can name and says so |
 
 Cross-repository decisions (the extraction program, the descend waves, the spec split, the cross-repository `go.work` cycle) are recorded in the consuming repositories' `specs/decisions/` and are never duplicated here. Numbering starts at `001` and covers fl1nt-internal decisions only. Number `014` is intentionally absent from this log: that decision is engine-side (loop completion at a step-budget boundary) and is not fl1nt-internal, so the slot is never filled here.

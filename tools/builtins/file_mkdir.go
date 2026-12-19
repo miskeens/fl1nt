@@ -48,17 +48,25 @@ type CreateDirectoryInput struct {
 	Path string `json:"path"`
 }
 
-// Judge uses session roots check for write operations.
+// Judge refuses a target excluded by .aiignore — or an .aiignore file itself
+// — outright (a Deny the registry turns into a flat refusal), then applies
+// the session-roots check for write operations. The target is a directory, so
+// directory-only .aiignore patterns apply even before it exists.
 func (t *CreateDirectoryTool) Judge(ctx context.Context, input json.RawMessage) tools.JudgeOutcome {
 	var params CreateDirectoryInput
 	if err := json.Unmarshal(input, &params); err != nil {
 		return tools.JudgeOutcome{}
 	}
+	// Mutation gate on the spelling — the same invariant as the other mutating
+	// tools: no create targets a path named ".aiignore", whatever it resolves to.
+	if outcome, denied := aiIgnoreMutationSpelled(ctx, params.Path); denied {
+		return outcome
+	}
 	params.Path = resolvePath(ctx, params.Path)
 	if err := validateResolvedPath(params.Path); err != nil {
 		return softOutcome(false, err.Error(), tools.ReasonCodeOutsideSessionRoots)
 	}
-	return judgeWriteInSessionRoots(ctx, params.Path)
+	return judgeWriteInSessionRoots(ctx, params.Path, true)
 }
 
 // Execute creates a directory and all parent directories.

@@ -4,7 +4,7 @@
 // on top of github.com/v0lka/flowsh. flowsh parses a bash/PowerShell command
 // into a frozen effect IR (filesystem/network/process/credential effects, an
 // exfiltration-pairing taint analysis, and a destructive-flags knowledge
-// base); this file turns that report into the fixed-priority criteria C1–C10
+// base); this file turns that report into the fixed-priority criteria C1–C11
 // that shell-exec judges (and the advisory on-demand judge) consume.
 //
 // Design contract:
@@ -12,11 +12,11 @@
 //   - The blocklist match stays in the tool's own Judge (bash_exec/posh_exec);
 //     it is NOT re-implemented here. This engine covers everything the
 //     effect IR can see.
-//   - Criteria are evaluated in the fixed priority C1–C10; every fired
+//   - Criteria are evaluated in the fixed priority C1–C11; every fired
 //     criterion is recorded in the digest, and the highest-severity fired
 //     criterion (ties broken by the fixed priority order) becomes the
 //     JudgeOutcome — a hard criterion is never dominated by a lower-numbered
-//     soft one.
+//     soft one, and a Deny criterion (C11) by none.
 //   - Canonicality: C1–C5 are hard AND canonical (hosts must never
 //     auto-override them). C5 fires only on an established cradle FLOW —
 //     the network→code-execution flow the analysis proved (fetched content
@@ -25,6 +25,8 @@
 //     C6 (unbounded analysis) and C7 (external-content ingest) are hard but
 //     NON-canonical — an analysis limitation and a flow the advisory judge
 //     may clear — as is C10 (exec scope). C8/C9 are soft scope questions.
+//     C11 (the .aiignore access boundary) is hard and canonical AND a Deny:
+//     the registry refuses the call outright, no confirmation can lift it.
 //   - The flowsh score/grade are carried in the digest for context but are
 //     deliberately NOT used as decision thresholds — the criteria fire off
 //     structural facts (effect kinds, targets, KB classes), not scores.
@@ -41,6 +43,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -234,7 +237,10 @@ type ShellAnalysis struct {
 	Digest ShellAnalysisDigest
 	// Outcome is the winning fired criterion — the highest severity, ties
 	// broken by the fixed priority order — expressed as a JudgeOutcome.
-	// Allow=true (zero value otherwise) when no criterion fired.
+	// Allow=true (zero value otherwise) when no criterion fired. When the
+	// winner is C11 (the .aiignore access boundary) the outcome carries
+	// Deny: the registry refuses the call outright instead of escalating it
+	// to a confirmation.
 	Outcome JudgeOutcome
 	// Canonical reports whether the winning reason is canonical — a hard
 	// security control a host must never auto-override. False for soft
@@ -250,13 +256,16 @@ type ShellAnalysis struct {
 // ─────────────────────────────────────────────────────────────────────────
 
 // AnalyzeShellCommandForJudge runs the flowsh-based deterministic analysis of
-// one shell-exec tool input and maps it onto the C1–C10 criteria. It is the
+// one shell-exec tool input and maps it onto the C1–C11 criteria. It is the
 // advisory-path helper: callers feed it the tool name ("bash_exec" or
 // "posh_exec", which selects the dialect) and the tool's raw JSON input
 // ({command, working_directory}); the returned ShellAnalysis carries the
 // digest plus the winning judge outcome. Session roots for the containment
 // criteria (C4/C9/C10) come from ctx exactly as they did for the former shell-path
-// containment check; with no roots attached those criteria cannot fire.
+// containment check; with no roots attached those criteria cannot fire. The
+// .aiignore access boundary (C11) likewise comes from ctx — the host-attached
+// [IgnoreChecker] ([WithIgnoreChecker]); with no checker attached C11 cannot
+// fire, exactly as the file tools' boundary stays inert.
 // Host-known variable bindings attached via [WithShellVarBindings] are
 // forwarded to the analyzer (flowsh Options.Vars): every binding behaves as
 // though the script had assigned it a literal value before its first
@@ -523,7 +532,7 @@ func ShellVarBindingsFrom(ctx context.Context) map[string]string {
 // criterion fired). When nothing is attached it returns the empty outcome,
 // deferring the call to the advisory judges. When the attachment carries an
 // error — the analyzer or its embedded knowledge base failed to initialise,
-// so the deterministic floor (C1–C10) is unavailable for this call — it FAILS
+// so the deterministic floor (C1–C11) is unavailable for this call — it FAILS
 // CLOSED: a hard canonical [ReasonCodeCommandAnalysisUnavailable] outcome, so
 // the call still escalates under an `allow` policy and blocks under
 // verify-on-edit's unattended path, instead of running with no floor at all.
@@ -558,7 +567,7 @@ func ShellJudgeOutcome(ctx context.Context, toolName string) JudgeOutcome {
 // Criteria engine
 // ─────────────────────────────────────────────────────────────────────────
 
-// evaluateShellReport applies the fixed-priority criteria C1–C10 to a flowsh
+// evaluateShellReport applies the fixed-priority criteria C1–C11 to a flowsh
 // report and assembles the digest + winning outcome. It never fails: a report
 // is always assessable (flowsh itself degrades to ⊤/conservative, which C6/C7
 // handle). command is the raw tool-input command text — used only to verify
@@ -566,12 +575,17 @@ func ShellJudgeOutcome(ctx context.Context, toolName string) JudgeOutcome {
 // never reaches the digest (the no-input-echo contract). lang is the dialect
 // the command was analyzed in: the system-path classifier is dialect-aware,
 // because a forward-slash "/Windows/…" is a system path under PowerShell but
-// an ordinary path under bash.
+// an ordinary path under bash. C11 additionally reads the host-attached
+// [IgnoreChecker] from ctx (the .aiignore access boundary).
 func evaluateShellReport(ctx context.Context, workDir, command string, lang api.Lang, report *api.Report) *ShellAnalysis {
 	var criteria []ShellCriterion
 	fire := func(code JudgeReasonCode, severity JudgeSeverity, canonical bool) {
 		criteria = append(criteria, ShellCriterion{Fired: code, Severity: severity, Canonical: canonical})
 	}
+	// detail carries the per-code evidence prose for the winner's Reason —
+	// today only C11 names the refused path (the operand the model itself
+	// spelled), exactly as the file tools' refusals do.
+	detail := map[JudgeReasonCode]string{}
 
 	hasPrivEsc := shellHasEffectKind(report, engine.KindPrivEsc)
 	hasCredAccess := shellHasEffectKind(report, engine.KindCredAccess)
@@ -665,13 +679,35 @@ func evaluateShellReport(ctx context.Context, workDir, command string, lang api.
 	if bounded && shellOutsideRootExecTargets(ctx, report, workDir) {
 		fire(ReasonCodeCommandExecOutsideRoots, JudgeSeverityHard, false)
 	}
+	// C11 — the .aiignore access boundary (ADR-022 D3/D4), the shell sibling
+	// of the file tools' Deny: a filesystem READ whose concrete, path-shaped
+	// target an .aiignore rule excludes fires ai_ignored_path; a filesystem
+	// WRITE or METADATA effect whose target IS an .aiignore file (by base
+	// name, at any depth) fires ai_ignore_mutation — the boundary's own rules
+	// are not model-mutable. Both are hard, canonical AND Deny: the registry
+	// refuses the call outright, no confirmation can lift it, whatever the
+	// group policy. Unlike every other criterion C11 consults the HOST's
+	// ignore checker (IgnoreCheckerFrom), so it fires only where the host
+	// attached one; a nil checker is no boundary, exactly as for the file
+	// tools. .gitignore is never an access rule. Limits (see
+	// shellAIIgnoreCriteria): ⊤ targets, bulk operations, indirect execution
+	// and stdout-borne content are outside C11.
+	for _, hit := range shellAIIgnoreCriteria(ctx, report, workDir) {
+		fire(hit.code, JudgeSeverityHard, true)
+		detail[hit.code] = hit.path
+	}
 
 	result := &ShellAnalysis{Digest: newShellAnalysisDigest(ctx, workDir, command, report, criteria)}
 	if len(criteria) > 0 {
 		winner := shellWinningCriterion(criteria)
+		reason := shellCriterionReason(winner.Fired)
+		if refused, ok := detail[winner.Fired]; ok && refused != "" {
+			reason += ": " + refused
+		}
 		result.Outcome = JudgeOutcome{
 			Allow:      false,
-			Reason:     shellCriterionReason(winner.Fired),
+			Deny:       shellCriterionDenies(winner.Fired),
+			Reason:     reason,
 			Severity:   winner.Severity,
 			ReasonCode: winner.Fired,
 		}
@@ -685,27 +721,55 @@ func evaluateShellReport(ctx context.Context, workDir, command string, lang api.
 }
 
 // shellWinningCriterion selects the outcome's winning criterion from the fired
-// set: severity decides first, so a hard criterion is never dominated by a
-// lower-numbered soft one (the C10 exec-scope signal must not be masked by the
-// soft C9 filesystem-scope note); ties keep the fixed priority order (the
-// append order), so among equally severe criteria the lowest-numbered wins.
-// The canonical criteria (C1–C5) are always hard and already lead the append
-// order, so this changes the outcome only where a hard criterion sits after a
-// soft one.
+// set by rank: a Deny criterion (C11 — the registry refuses the call, no
+// confirmation) outranks every escalation, then severity decides, so a hard
+// criterion is never dominated by a lower-numbered soft one (the C10
+// exec-scope signal must not be masked by the soft C9 filesystem-scope note);
+// ties keep the fixed priority order (the append order), so among equally
+// ranked criteria the lowest-numbered wins. The canonical criteria (C1–C5)
+// are always hard and already lead the append order, so this changes the
+// outcome only where a hard criterion sits after a soft one.
 func shellWinningCriterion(criteria []ShellCriterion) ShellCriterion {
 	winner := criteria[0]
 	for _, c := range criteria[1:] {
-		if c.Severity == JudgeSeverityHard && winner.Severity == JudgeSeveritySoft {
+		if shellCriterionRank(c) > shellCriterionRank(winner) {
 			winner = c
 		}
 	}
 	return winner
 }
 
+// shellCriterionRank orders fired criteria for the winner selection: a Deny
+// criterion outranks a hard escalation, which outranks a soft one. Equal ranks
+// keep the fixed priority order.
+func shellCriterionRank(c ShellCriterion) int {
+	switch {
+	case shellCriterionDenies(c.Fired):
+		return 2
+	case c.Severity == JudgeSeverityHard:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// shellCriterionDenies reports whether a fired criterion is a registry DENY
+// rather than an escalation: the two .aiignore access-boundary codes (C11).
+// Like the file tools' refusals they are policy-independent — the registry
+// returns a zero-class error result and never routes them to a confirmation —
+// which is why no judge ever sees them to waive.
+func shellCriterionDenies(code JudgeReasonCode) bool {
+	return code == ReasonCodeAIIgnoredPath || code == ReasonCodeAIIgnoreMutation
+}
+
 // shellCriterionReason returns the human-readable prose for a fired
 // criterion. Prose may be reworded freely; the code is the contract.
 func shellCriterionReason(code JudgeReasonCode) string {
 	switch code {
+	case ReasonCodeAIIgnoredPath:
+		return "Shell analysis: filesystem read of a path excluded by an .aiignore rule (agent access boundary)"
+	case ReasonCodeAIIgnoreMutation:
+		return "Shell analysis: filesystem write/metadata effect on an .aiignore file — the agent access boundary's own rules are not model-mutable"
 	case ReasonCodeCommandExfilFlow:
 		return "Shell analysis: secret/credential read paired with tainted network egress (exfiltration flow)"
 	case ReasonCodeCommandPrivilegeEscalation:
@@ -793,6 +857,147 @@ var shellExecKinds = []engine.EffectKind{engine.KindCodeExec, engine.KindProcSpa
 // no-echo contract), so the matched paths are deliberately not consumed.
 func shellOutsideRootExecTargets(ctx context.Context, report *api.Report, workDir string) bool {
 	return len(shellOutsideRoots(ctx, report, workDir, shellExecKinds, true)) > 0
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// C11 — the .aiignore access boundary
+// ─────────────────────────────────────────────────────────────────────────
+
+// shellAIIgnoreFileName is the ignore file whose rules form the agent's ACCESS
+// boundary (ADR-022 D3); its sibling .gitignore is discovery-only and never
+// an access rule.
+const shellAIIgnoreFileName = ".aiignore"
+
+// shellAIIgnoreHit is one C11 criterion fired over the report: its code and
+// the first concrete target that produced it. The path feeds only the
+// winner's Reason prose (the operand the model itself spelled, named the way
+// the file tools' refusals name theirs); the digest records the code, never
+// the path.
+type shellAIIgnoreHit struct {
+	code JudgeReasonCode
+	path string
+}
+
+// shellAIIgnoreCriteria evaluates criterion C11 — the .aiignore access
+// boundary (ADR-022 D3/D4) — over the report's filesystem effects and returns
+// the fired codes in a fixed order (ai_ignore_mutation before
+// ai_ignored_path), each at most once and naming the first target that
+// produced it; nil when nothing matched.
+//
+// Resolution reuses the containment walk's shape ([shellOutsideRoots]): only
+// concrete, path-shaped targets of non-⊤ effects are consulted, CLI operand
+// noise is discarded by [shellPathLikeTarget], relative targets are anchored
+// to workDir (else the workspace) by [shellResolveTarget], and harmless
+// bit-bucket devices (/dev/null, NUL) are skipped. Every effect mode counts —
+// a transitive or conditional read of an excluded path is still a read the
+// command text names.
+//
+//   - READ side (KindFSRead): a target the host checker's IgnoredByAIIgnore
+//     excludes fires ai_ignored_path. The leaf's isDir comes from the
+//     filesystem ([shellTargetIsDir]), so a directory-only rule ("secrets/")
+//     matches an existing directory operand the way list_directory's judge
+//     matches it; an excluded ancestor directory decides for everything
+//     beneath it whatever the leaf is.
+//   - WRITE/METADATA side (KindFSWrite, KindFSMeta): a target whose base name
+//     is .aiignore — at any depth, case-folded on a case-insensitive session
+//     ([CaseInsensitivePathsFrom]), exactly like the file tools — fires
+//     ai_ignore_mutation. That covers every spelling the IR produces for a
+//     mutation: a redirection (echo x > .aiignore), rm, mv onto or away from
+//     the file, chmod, touch. Reading .aiignore is allowed: the boundary is
+//     write-protected, not secret.
+//
+// Limits, by construction:
+//
+//   - ⊤ targets (cat $F) are skipped — an unresolved expansion is C6's
+//     territory (ADR-022 D4), never a guessed path;
+//   - bulk operations that name a container rather than the excluded entries
+//     (git checkout ., git clean, tar -x, rsync, grep -r .) carry no per-file
+//     target to match, so C11 does not see the excluded files they touch —
+//     the container itself (".", the workspace root) is never excluded;
+//   - indirect execution (make, an interpreter or shell run on a script,
+//     xargs) is opaque: the report carries the spawn/exec, not the files the
+//     child reads;
+//   - stdout-borne content — an excluded file's content reaching the output
+//     through a bulk read, a glob or a tool the IR does not model — is not a
+//     target and is outside C11;
+//   - a shell WRITE to an excluded path that is not itself .aiignore (rm
+//     secret.txt) is not C11: the write side gates only the boundary's own
+//     file (ADR-022 D4 scopes the shell boundary to reads).
+//
+// The host opt-in mirrors the file tools: with no [IgnoreChecker] attached
+// there are no .aiignore rules at all and nothing fires — not even for a
+// write to a file named .aiignore, which would be inert.
+func shellAIIgnoreCriteria(ctx context.Context, report *api.Report, workDir string) []shellAIIgnoreHit {
+	checker := IgnoreCheckerFrom(ctx)
+	if checker == nil {
+		return nil
+	}
+	base := workDir
+	if base == "" {
+		base = WorkspacePathFrom(ctx)
+	}
+	var mutation, ignored string
+	for _, e := range report.Effects {
+		if e.Target.IsTop() {
+			continue
+		}
+		read := e.Kind == engine.KindFSRead
+		mutate := e.Kind == engine.KindFSWrite || e.Kind == engine.KindFSMeta
+		if !read && !mutate {
+			continue
+		}
+		for _, t := range e.Target.Targets() {
+			if !shellPathLikeTarget(t) {
+				continue
+			}
+			abs, ok := shellResolveTarget(t, base)
+			if !ok || shellIsHarmlessDevicePath(abs) {
+				continue
+			}
+			if mutate && mutation == "" && shellIsAIIgnoreFile(ctx, abs) {
+				mutation = abs
+			}
+			if read && ignored == "" && checker.IgnoredByAIIgnore(abs, shellTargetIsDir(abs)) {
+				ignored = abs
+			}
+		}
+	}
+	var hits []shellAIIgnoreHit
+	if mutation != "" {
+		hits = append(hits, shellAIIgnoreHit{code: ReasonCodeAIIgnoreMutation, path: mutation})
+	}
+	if ignored != "" {
+		hits = append(hits, shellAIIgnoreHit{code: ReasonCodeAIIgnoredPath, path: ignored})
+	}
+	return hits
+}
+
+// shellIsAIIgnoreFile reports whether an absolute shell-analysis target names
+// an .aiignore file at any depth. The base name is taken over BOTH separator
+// styles, so a Windows-shaped target classifies the same on a POSIX analyzer
+// host; the comparison follows the session's case-sensitivity flag
+// ([CaseInsensitivePathsFrom]), like the file tools' judge: .AIIGNORE is the
+// ignore file on a case-insensitive root and an unrelated dotfile on a
+// case-sensitive one.
+func shellIsAIIgnoreFile(ctx context.Context, absPath string) bool {
+	base := path.Base(strings.ReplaceAll(absPath, `\`, "/"))
+	if CaseInsensitivePathsFrom(ctx) {
+		return strings.EqualFold(base, shellAIIgnoreFileName)
+	}
+	return base == shellAIIgnoreFileName
+}
+
+// shellTargetIsDir reports whether an absolute shell-analysis target is an
+// existing directory (false for a missing or non-directory path), so C11's
+// read side can evaluate directory-only .aiignore patterns for a leaf whose
+// kind the effect does not fix (ls/cp of a directory, cat of a file) — the
+// same probe the file tools' read judges make. It is the criteria engine's
+// one filesystem touch: the ignore checker it feeds already loads the ignore
+// files from disk, so the verdict is no more host-state-dependent than the
+// rules themselves.
+func shellTargetIsDir(absPath string) bool {
+	info, err := os.Stat(absPath)
+	return err == nil && info.IsDir()
 }
 
 // shellEffectKindsHas reports whether kinds contains e.Kind.
@@ -1199,7 +1404,7 @@ func newShellAnalysisDigest(ctx context.Context, workDir, command string, report
 //   - the CANONICAL effect set (flowsh v2 Canonical): each effect rendered as
 //     its stable key "Kind|Mode|[targets]" plus reversibility ("|R"/"|I"),
 //     staging-folded and stripped of non-path operand targets.
-//   - the codes of the fired criteria (C1–C10), sorted.
+//   - the codes of the fired criteria (C1–C11), sorted.
 //   - the workspace-scoped verification marker (B).
 //
 // Every component is sorted and deduplicated, so the rendering is a pure

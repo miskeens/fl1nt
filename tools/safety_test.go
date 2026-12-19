@@ -24,6 +24,11 @@ func TestIsCanonicalReasonCode(t *testing.T) {
 		ReasonCodeUnassessablePath,
 		ReasonCodeSymlinkEscape,
 		ReasonCodeGitInternal,
+		// The .aiignore access boundary — canonical for hosts reading codes
+		// off results; in the registry itself it never escalates, so no judge
+		// ever sees it to waive.
+		ReasonCodeAIIgnoredPath,
+		ReasonCodeAIIgnoreMutation,
 	}
 	for _, code := range canonical {
 		if !IsCanonicalReasonCode(code) {

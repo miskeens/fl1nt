@@ -49,12 +49,14 @@ type DeleteFileInput struct {
 	Path string `json:"path"`
 }
 
-// Judge uses session roots check for write operations. The judge evaluates
-// the path as spelled in its final component (no symlink resolution of the
-// target): delete_file unlinks the path itself, POSIX rm style, so the LINK
-// path is what must be assessed — an in-root link is auto-approved and its
-// target is never touched, while a link pointing outside the roots escalates
-// to user confirmation.
+// Judge refuses a target excluded by .aiignore — or an .aiignore file itself
+// (a link named ".aiignore" included, since removing it removes the ignore
+// file) — outright, then applies the session-roots check for write
+// operations. The judge evaluates the path as spelled in its final component
+// (no symlink resolution of the target): delete_file unlinks the path itself,
+// POSIX rm style, so the LINK path is what must be assessed — an in-root link
+// is auto-approved and its target is never touched, while a link pointing
+// outside the roots escalates to user confirmation.
 func (t *DeleteFileTool) Judge(ctx context.Context, input json.RawMessage) tools.JudgeOutcome {
 	var params DeleteFileInput
 	if err := json.Unmarshal(input, &params); err != nil {
@@ -64,7 +66,7 @@ func (t *DeleteFileTool) Judge(ctx context.Context, input json.RawMessage) tools
 	if err := validateResolvedPath(params.Path); err != nil {
 		return softOutcome(false, err.Error(), tools.ReasonCodeOutsideSessionRoots)
 	}
-	return judgeWriteInSessionRootsUnresolved(ctx, params.Path)
+	return judgeWriteInSessionRootsUnresolved(ctx, params.Path, false)
 }
 
 // Execute deletes a single file. Returns an error if the path is a directory.

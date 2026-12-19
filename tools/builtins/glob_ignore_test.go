@@ -12,12 +12,14 @@ import (
 	"github.com/v0lka/fl1nt/tools"
 )
 
-// ignoreCheckerForDir builds a single-root IgnoreChecker rooted at dir.
+// ignoreCheckerForDir builds a single-root IgnoreChecker rooted at dir,
+// typed as the tools contract it is plugged into (tools.IgnoreChecker carries
+// both the discovery query and the .aiignore access-boundary query).
 // NewResolver canonicalizes the root via longest-existing-prefix symlink
 // resolution, so the checker is robust to either path form callers supply
 // (raw or resolved). Tests therefore no longer need to manually resolve the
 // root to match the path form glob/ripgrep emit.
-func ignoreCheckerForDir(t *testing.T, dir string) ignore.IgnoreChecker {
+func ignoreCheckerForDir(t *testing.T, dir string) tools.IgnoreChecker {
 	t.Helper()
 	r, err := ignore.NewResolver(dir)
 	if err != nil {

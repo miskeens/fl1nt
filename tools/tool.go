@@ -2,7 +2,7 @@
 // the Tool interface, ToolResult, BaseTool, capability groups (see specs/domains/tool-system/README.md),
 // cache modes, the tool-name taxonomy, the registry with its policy and
 // confirmation funnel, input validation (Gate 1), the symlink gate, file
-// coherence, the flowsh-backed shell analysis (criteria C1–C10) and shell
+// coherence, the flowsh-backed shell analysis (criteria C1–C11) and shell
 // invocation plumbing, the built-in tool catalog, and the MCP gateway
 // (Gate 2b source-tag). The LLM-backed judge implementation is host material
 // (session-pinned) and lives in the host; this package owns the

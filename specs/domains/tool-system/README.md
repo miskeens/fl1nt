@@ -62,13 +62,17 @@ const (
 // PolicyUserConfirm at every enforcement point (ParseToolPolicy for strings,
 // ToolRegistry.Execute and SetPolicyOverride for numbers).
 
-// Optional per-tool safety heuristic. JudgeOutcome carries Allow, Reason,
-// Severity, and ReasonCode: JudgeSeverityHard (the zero value — fail-closed)
-// marks a fired security control (blocklist pattern, a flowsh criterion,
-// SSRF); JudgeSeveritySoft
-// marks a scope question (path containment). ReasonCode is the typed, stable
-// classification of the reason delivered to the host as
-// ConfirmationRequest.JudgeReasonCode. Allow=false with an empty Reason means
+// Optional per-tool safety heuristic, judged ONCE per call before the policy
+// decides (every policy but always_deny). JudgeOutcome carries Allow, Reason,
+// Severity, ReasonCode, and Deny: JudgeSeverityHard (the zero value —
+// fail-closed) marks a fired security control (blocklist pattern, a flowsh
+// criterion, SSRF); JudgeSeveritySoft marks a scope question (path
+// containment). ReasonCode is the typed, stable classification of the reason
+// delivered to the host as ConfirmationRequest.JudgeReasonCode on an
+// escalation and rendered into the refusal on a Deny. Deny=true is a
+// policy-independent refusal — a zero-class error result under every policy,
+// never a confirmation (the .aiignore access boundary: ai_ignored_path,
+// ai_ignore_mutation). Allow=false with an empty Reason means
 // "no tool-specific concern" and the tool proceeds.
 type ToolJudger interface {
     Judge(ctx context.Context, input json.RawMessage) JudgeOutcome
@@ -124,8 +128,15 @@ ToolRegistry.Execute(ctx, name, input)
 │     ToolResult naming the offending path and the valid parameters;
 │     class ErrorKind=invalid_call (InvalidCallResult)
 └─ 3. Resolve effective policy (per-tool override, else the tool's DefaultPolicy):
-      ├─ PolicyAlwaysAllow  → execute (escalate to confirmation if a ToolJudger flags it)
-      ├─ PolicyAlwaysDeny   → reject with an error result (unspecified class)
+      ├─ PolicyAlwaysDeny   → reject with an error result (unspecified class);
+      │                        the judge is not consulted
+      ├─ otherwise, a ToolJudger (if any) is judged ONCE, before the policy switch:
+      │     Deny=true       → refuse: zero-class error result naming the reason
+      │                        and code, no confirmation, no execution
+      │                        (the .aiignore access boundary — policy-independent)
+      ├─ PolicyAlwaysAllow  → execute (escalate to confirmation if the judge
+      │                        returned Allow=false with a reason — same outcome,
+      │                        never a second Judge call)
       ├─ PolicyUserConfirm  → consult ConfirmFunc; DENIED (fail-closed) if none configured
       └─ anything else      → treated as PolicyUserConfirm: the confirmation funnel,
                               DENIED (fail-closed) if no ConfirmFunc is configured
@@ -135,7 +146,7 @@ ToolRegistry.Execute(ctx, name, input)
 
 The executor calls the registry through the narrow `ToolExecutor` interface (`Execute`, `GetToolSource`, `IsToolUntrusted`, `CacheStrategy`). `GetToolSource` returns `"core"` or the MCP server name; `IsToolUntrusted` reports whether a tool's output is from an untrusted source (`tool.IsUntrusted()` true **or** MCP source category) — driving the `<untrusted-content>` wrapping of observations. `CacheStrategy(ctx, name, input)` reports the cache mode the executor should use for a tool's result; a read tool opts into content-backed caching by implementing the optional `ContentBackedReader` interface, otherwise `CacheModeDefault` keeps the existing file-backed heuristic.
 
-The LLM-backed safety judge is **not** part of this package: the implementation is host material and lives in the consuming host. What this library owns is the per-tool `ToolJudger` contract (the `Judge` method a tool itself implements, consulted by the registry before an `AlwaysAllow` tool executes), the `JudgeOutcome` / `JudgeSeverity` / `JudgeReasonCode` vocabulary it reports through, and the embedded system prompts in `tools/judgeprompts` (`JudgeSystem`, `JudgeStrictSystem`, `StepLimitSystem`) that a host-side LLM judge loads. The deterministic shell floor is likewise host-attached: the host pre-computes `AnalyzeShellCommandForJudge` once per call and attaches it with `WithShellAnalysis`, and `ShellJudgeOutcome` turns that attachment into the shell tools' outcome — the empty outcome when nothing is attached (deferring to the host's LLM judge), and a fail-closed `command_analysis_unavailable` outcome when the attached analysis carries an error.
+The LLM-backed safety judge is **not** part of this package: the implementation is host material and lives in the consuming host. What this library owns is the per-tool `ToolJudger` contract (the `Judge` method a tool itself implements, consulted by the registry exactly once per call before the policy decides — a `Deny` is a flat refusal under every policy, any other verdict leaves the policy to decide as before), the `JudgeOutcome` / `JudgeSeverity` / `JudgeReasonCode` vocabulary it reports through, and the embedded system prompts in `tools/judgeprompts` (`JudgeSystem`, `JudgeStrictSystem`, `StepLimitSystem`) that a host-side LLM judge loads. The deterministic shell floor is likewise host-attached: the host pre-computes `AnalyzeShellCommandForJudge` once per call and attaches it with `WithShellAnalysis`, and `ShellJudgeOutcome` turns that attachment into the shell tools' outcome — the empty outcome when nothing is attached (deferring to the host's LLM judge), and a fail-closed `command_analysis_unavailable` outcome when the attached analysis carries an error.
 
 > **Breaking change (cache_mode):** `CacheStrategy` is a required method on the exported `agent.ToolExecutor` interface. External implementors (custom registries, wrappers, mocks) must add it — returning `tools.CacheModeDefault` preserves prior behavior. On the `Tool` side the capability remains optional via `ContentBackedReader`.
 
@@ -159,8 +170,8 @@ This is defense-in-depth (OWASP ASI02-R2), not a policy gate: it complements, ne
 - `Execute` validates the call input structurally (`ValidateToolInput`) before any policy or override is consulted; the check fails OPEN — an unmodeled schema construct never blocks a call the tool itself would accept. Opt out with `SetInputValidationEnabled(false)` (enabled by default).
 - `Execute` is **fail-closed**: a `PolicyUserConfirm` tool with no `ConfirmFunc` configured is DENIED — mutating tools never execute silently.
 - The `ToolPolicy` set is **closed**: `ToolPolicy.Valid()` reports membership, `SetPolicyOverride` clamps an out-of-range value to `PolicyUserConfirm`, and `Execute` makes `PolicyAlwaysAllow` an explicit case with a fail-closed default branch — an unknown policy (a typo, an untyped conversion, a constant from a newer version) always goes through the confirmation funnel and never falls through to unguarded execution.
-- A `PolicyAlwaysAllow` tool may implement `ToolJudger` to escalate a call to confirmation; a denied escalation is also fail-closed.
-- `ShellJudgeOutcome` defers to the deterministic analysis attached via `WithShellAnalysis`: with nothing attached it returns the empty outcome, and with an attached analysis that carries an error it fails closed with the canonical `command_analysis_unavailable` code.
+- A tool may implement `ToolJudger`; the registry judges exactly once per call before the policy decides. A `Deny` outcome is a flat, policy-independent refusal (zero-class error result, no confirmation, no execution) — the `.aiignore` access boundary (`ai_ignored_path`, `ai_ignore_mutation`) cannot be lifted by a confirmation, a policy override or any autonomy mode. Under `PolicyAlwaysAllow` an escalation (`Allow=false` with a reason) is also fail-closed.
+- `ShellJudgeOutcome` defers to the deterministic analysis attached via `WithShellAnalysis`: with nothing attached it returns the empty outcome, and with an attached analysis that carries an error it fails closed with the canonical `command_analysis_unavailable` code. The analysis' `.aiignore` boundary (criterion C11) comes back as the same `Deny` the file tools' judges answer, so the registry refuses the shell call outright.
 - An MCP tool may **not** shadow an already-registered non-MCP tool of the same name — `RegisterWithSource` and `RegisterWithSourceCategory` both return an error on shadowing; the log-and-skip lives at the MCP gateway call site (`RegisterTools`/`Reconfigure` log "MCP tool registration rejected" and continue). A built-in tool can always replace an MCP tool; an MCP server re-registering its own tools is allowed.
 - MCP tools default to `PolicyUserConfirm` and always report `IsUntrusted() == true`.
 - Built-in untrusted tools set `Untrusted: true` on their `BaseTool`.

@@ -54,17 +54,25 @@ type WriteFileInput struct {
 	Content string `json:"content"`
 }
 
-// Judge uses session roots check for write operations.
+// Judge refuses a target excluded by .aiignore — or an .aiignore file itself
+// — outright (a Deny the registry turns into a flat refusal), then applies
+// the session-roots check for write operations.
 func (t *WriteFileTool) Judge(ctx context.Context, input json.RawMessage) tools.JudgeOutcome {
 	var params WriteFileInput
 	if err := json.Unmarshal(input, &params); err != nil {
 		return tools.JudgeOutcome{}
 	}
+	// Mutation gate on the spelling: this tool writes THROUGH a final-component
+	// symlink (the atomic rename lands on the resolved target), so a link
+	// named ".aiignore" is refused by name before resolution hides it.
+	if outcome, denied := aiIgnoreMutationSpelled(ctx, params.Path); denied {
+		return outcome
+	}
 	params.Path = resolvePath(ctx, params.Path)
 	if err := validateResolvedPath(params.Path); err != nil {
 		return softOutcome(false, err.Error(), tools.ReasonCodeOutsideSessionRoots)
 	}
-	return judgeWriteInSessionRoots(ctx, params.Path)
+	return judgeWriteInSessionRoots(ctx, params.Path, false)
 }
 
 // Execute writes content to a file, creating parent directories if needed.

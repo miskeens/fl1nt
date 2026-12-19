@@ -140,6 +140,20 @@ const (
 	// (hard severity, mirroring ReasonCodeSymlinkEscape): the call escalates
 	// to user confirmation and hosts must never auto-override it.
 	ReasonCodeGitInternal JudgeReasonCode = "git_internal_path"
+	// ReasonCodeAIIgnoredPath marks a file-tool call whose target is excluded
+	// by an `.aiignore` rule — the operator-declared access boundary (ADR-022
+	// D3). It is carried by a JudgeOutcome with Deny set, so it never
+	// escalates: the registry refuses the call with a zero-class error result
+	// whatever the tool's policy, and no confirmation can lift it (the remedy
+	// is the user editing `.aiignore`, not approving the call). `.gitignore`
+	// never fires it — that file is discovery-only, never an access rule.
+	ReasonCodeAIIgnoredPath JudgeReasonCode = "ai_ignored_path"
+	// ReasonCodeAIIgnoreMutation marks a mutating file-tool call whose target
+	// IS an `.aiignore` file (any depth) — the boundary's own configuration
+	// is not model-mutable, otherwise the model could delete or rewrite the
+	// rules that exclude it. Like ReasonCodeAIIgnoredPath it is a Deny, never
+	// an escalation; editing `.gitignore` is NOT this code (discovery-only).
+	ReasonCodeAIIgnoreMutation JudgeReasonCode = "ai_ignore_mutation"
 	// ReasonCodeCommandExfilFlow marks a shell command whose flowsh analysis
 	// found a credential-exfiltration pairing — a secret read (CredAccess or
 	// FSRead of a secret-bearing path) reaching a tainted network egress
@@ -205,7 +219,7 @@ const (
 	// ReasonCodeCommandAnalysisUnavailable marks a shell command whose
 	// deterministic analysis could not be produced at all — the flowsh
 	// analyzer or its embedded knowledge base failed to initialise. The
-	// deterministic floor (criteria C1–C10) is unavailable for the call, so it
+	// deterministic floor (criteria C1–C11) is unavailable for the call, so it
 	// fails CLOSED: a fired control-like reason, hard and canonical, never
 	// auto-overridable, so the call still escalates under an `allow` policy
 	// and blocks under verify-on-edit's unattended path.
@@ -221,8 +235,9 @@ const (
 //     shell-analysis controls the digest marks canonical (exfiltration flow,
 //     privilege escalation, a system-path/raw-device write, an irreversible
 //     destructive write outside the session roots, and a download cradle),
-//     SSRF protection, a symlink escape out of the session roots, and a write
-//     into git internals;
+//     SSRF protection, a symlink escape out of the session roots, a write
+//     into git internals, and the `.aiignore` access boundary (an excluded
+//     target, or a mutation of the `.aiignore` file itself);
 //   - an input whose safety the judge is structurally unable to assess:
 //     degraded SSRF protection, an undeterminable URL/path, and a
 //     deterministic shell analysis that could not run at all.
@@ -233,6 +248,14 @@ const (
 // non-canonical, so a strict judge may positively clear them. The soft scope
 // codes are likewise not canonical. This is the set a host's "canonical hard
 // reason" backstop keys deterministic policy off.
+//
+// The two `.aiignore` codes are listed for completeness of that contract: the
+// built-in judges fire them only on a JudgeOutcome with Deny set, which the
+// registry turns into a flat refusal before any confirmation exists, so no
+// judge — strict, advisory or silent-mode — ever gets the chance to waive
+// them. A host that nevertheless reads the code off a result (logs, audits, a
+// host-side re-implementation of the dispatch) treats it like every other
+// canonical code: never auto-overridable.
 var canonicalReasonCodes = map[JudgeReasonCode]bool{
 	ReasonCodeCommandBlacklist:               true,
 	ReasonCodeCommandExfilFlow:               true,
@@ -247,6 +270,8 @@ var canonicalReasonCodes = map[JudgeReasonCode]bool{
 	ReasonCodeUnassessablePath:               true,
 	ReasonCodeSymlinkEscape:                  true,
 	ReasonCodeGitInternal:                    true,
+	ReasonCodeAIIgnoredPath:                  true,
+	ReasonCodeAIIgnoreMutation:               true,
 }
 
 // IsCanonicalReasonCode reports whether a JudgeReasonCode is canonical — a hard
@@ -269,7 +294,8 @@ func IsCanonicalReasonCode(code JudgeReasonCode) bool {
 // JudgeOutcome is the result of a tool-local safety judge: whether the call is
 // allowed, the reason when it is not, and how severe that reason is.
 // Allow=false with an empty Reason means "no tool-specific concern" — the
-// registry proceeds without escalating.
+// registry proceeds without escalating. A Deny (below) is a third outcome
+// beside allow and escalate: a flat refusal.
 type JudgeOutcome struct {
 	Allow    bool
 	Reason   string
@@ -278,12 +304,35 @@ type JudgeOutcome struct {
 	// It is the stable contract consumers key off; Reason remains the
 	// human-readable prose. The zero value means unclassified.
 	ReasonCode JudgeReasonCode
+	// Deny marks a policy-independent REFUSAL, distinct from an escalation.
+	// An escalation (Allow=false without Deny) asks the host to confirm the
+	// call; a Deny says the call must not run at all: the registry returns a
+	// zero-class error result naming Reason — no confirmation request, no
+	// advisory judge, no execution — whatever the tool's policy (allow,
+	// user_confirm or a host override) and whatever the host's autonomy
+	// posture. It is reserved for boundaries that are the user's own
+	// configuration rather than a judgment call (the `.aiignore` access
+	// boundary), which is why no confirmation can lift it: the remedy is the
+	// user changing that configuration, not approving the call. Severity and
+	// ReasonCode are still populated (hard, and one of the ai_* codes) so a
+	// host reading results by code can classify the refusal; a Deny with an
+	// empty Reason is still refused — fail-closed — with a generic message.
+	Deny bool
 }
 
 // ToolJudger is an optional interface that tools can implement to provide
-// tool-specific safety heuristics. When a tool with PolicyAlwaysAllow implements
-// this interface, the registry calls Judge before execution. If the judge returns
-// Allow=false with non-empty Reason, the call is escalated to user confirmation.
+// tool-specific safety heuristics. The registry calls Judge exactly once per
+// call, before the policy switch, whatever the tool's effective policy (an
+// always-deny policy is the one exception: the call is already refused by
+// policy and the judge is not consulted). The outcome is read in two tiers:
+//
+//   - Deny set: the call is refused outright with a zero-class error result
+//     (see JudgeOutcome.Deny) — no confirmation flow is entered.
+//   - otherwise the policy decides exactly as it would without a judge: an
+//     always-allowed tool escalates to user confirmation when the judge
+//     returns Allow=false with a non-empty Reason, and every other policy
+//     proceeds through its own funnel (the judge's non-deny verdict adds
+//     nothing there, and Judge is never called a second time).
 type ToolJudger interface {
 	Judge(ctx context.Context, input json.RawMessage) JudgeOutcome
 }

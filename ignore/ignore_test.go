@@ -7,7 +7,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,21 +18,21 @@ import (
 
 // writeFile is a small helper that writes content to a path under dir,
 // creating parent directories as needed.
-func writeFile(t *testing.T, dir, rel, content string) {
-	t.Helper()
+func writeFile(tb testing.TB, dir, rel, content string) {
+	tb.Helper()
 	full := joinRel(dir, rel)
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", full, err)
+		tb.Fatalf("mkdir %s: %v", full, err)
 	}
 	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-		t.Fatalf("write %s: %v", full, err)
+		tb.Fatalf("write %s: %v", full, err)
 	}
 }
 
 // touchFile creates an empty regular file at dir/rel (parents created).
-func touchFile(t *testing.T, dir, rel string) {
-	t.Helper()
-	writeFile(t, dir, rel, "")
+func touchFile(tb testing.TB, dir, rel string) {
+	tb.Helper()
+	writeFile(tb, dir, rel, "")
 }
 
 // joinRel joins a slash-separated relative path to dir using filepath.Join so
@@ -257,18 +259,21 @@ func TestResolver_NonMatchingPathNotIgnored(t *testing.T) {
 	assertNotIgnored(t, r, joinRel(t.TempDir(), "x.log"), false)
 }
 
-func TestResolver_NegationSkipped(t *testing.T) {
+// TestResolver_NegationLastMatchWins pins git's '!' semantics: a later rule
+// re-includes what an earlier rule excluded, while every other path the
+// earlier rule matched stays ignored.
+func TestResolver_NegationLastMatchWins(t *testing.T) {
 	root := t.TempDir()
-	// Negation unsupported: everything ignored, then un-ignored via '!'.
-	// Since negation is a no-op, the '*.tmp' rule still ignores tmp files.
 	writeFile(t, root, ".gitignore", "*.tmp\n!keep.tmp\n")
 	touchFile(t, root, "keep.tmp")
+	touchFile(t, root, "other.tmp")
 
 	r, err := NewResolver(root)
 	if err != nil {
 		t.Fatalf("NewResolver: %v", err)
 	}
-	assertIgnored(t, r, joinRel(root, "keep.tmp"), false)
+	assertNotIgnored(t, r, joinRel(root, "keep.tmp"), false) // re-included by '!'
+	assertIgnored(t, r, joinRel(root, "other.tmp"), false)   // still excluded
 }
 
 func TestResolver_UnionOfGitignoreAndAiignore(t *testing.T) {
@@ -526,11 +531,12 @@ func TestResolverWithOptions_ExtraPatternsLayerOnTopOfFiles(t *testing.T) {
 	assertNotIgnored(t, r, joinRel(root, "keep.txt"), false)
 }
 
-// TestResolverWithOptions_ExtraPatternsPruneWalk verifies extra patterns
-// participate in load-time directory pruning: a nested ignore file beneath a
-// directory ignored only by an extra pattern is never collected, exactly as
-// for root-file rules (TestResolver_PrunesIgnoredSubtreeDuringLoad).
-func TestResolverWithOptions_ExtraPatternsPruneWalk(t *testing.T) {
+// TestResolverWithOptions_ExtraPatternsDoNotLeakNestedRules replaces the
+// former load-time pruning probe. There is no load walk any more; the
+// equivalent property is that a nested ignore file beneath a directory an
+// extra pattern excludes never leaks rules into the rest of the tree, because
+// a query for any other path never loads that directory's files.
+func TestResolverWithOptions_ExtraPatternsDoNotLeakNestedRules(t *testing.T) {
 	root := t.TempDir()
 	// vendored/ is ignored only by the extra pattern, not by any ignore file.
 	writeFile(t, root, "vendored/.gitignore", "*.txt\n")
@@ -544,26 +550,24 @@ func TestResolverWithOptions_ExtraPatternsPruneWalk(t *testing.T) {
 		t.Fatalf("NewResolverWithOptions: %v", err)
 	}
 
-	// Only the extra pattern may be compiled: with pruning the two nested
-	// ignore files are never read. Collecting them would yield 3 patterns
-	// (the extra pattern plus the two directory-scoped rules), so this count
-	// is the direct pruning probe.
-	if len(r.patterns) != 1 {
-		t.Fatalf("compiled %d patterns, want 1 (nested ignore files beneath an extra-pattern dir are pruned): %+v", len(r.patterns), r.patterns)
-	}
-
 	// The vendored/ dir and its contents are ignored by the extra pattern...
 	assertIgnored(t, r, joinRel(root, "vendored"), true)
 	assertIgnored(t, r, joinRel(root, "vendored/doc.md"), false)
-	// ...but its nested ignore files were pruned, so their patterns do not
-	// leak into the rest of the tree.
+	// ...and its nested ignore files never leak: a root-level query consults
+	// only the root's files, so the directory-scoped "*.txt" / "*.md" rules
+	// do not exist for any other path.
 	assertNotIgnored(t, r, joinRel(root, "notes.txt"), false)
 	assertNotIgnored(t, r, joinRel(root, "readme.md"), false)
-	// The pruning probe that flips on regression: were vendored/.aiignore
-	// collected, its directory-scoped "vendored/**/*.md" rule would make the
-	// origin-scoped query true; pruned, no .aiignore rule exists at all.
-	if r.IgnoredByAIIgnore(joinRel(root, "vendored/doc.md"), false) {
-		t.Errorf("IgnoredByAIIgnore(vendored/doc.md) = true, want false (nested .aiignore beneath an extra-pattern dir is pruned)")
+	// The .aiignore query is a separate (hard-deny) layer: the extra pattern
+	// does not exclude vendored/ for it, so the nested .aiignore IS consulted
+	// for a path beneath vendored/. The former load-time pruning produced a
+	// false negative here; lazy resolution has none.
+	if !r.IgnoredByAIIgnore(joinRel(root, "vendored/doc.md"), false) {
+		t.Errorf("IgnoredByAIIgnore(vendored/doc.md) = false, want true (the nested .aiignore is a hard deny the config layer cannot prune)")
+	}
+	// And that nested .aiignore still does not leak to the root level.
+	if r.IgnoredByAIIgnore(joinRel(root, "readme.md"), false) {
+		t.Errorf("IgnoredByAIIgnore(readme.md) = true, want false (nested .aiignore is scoped to vendored/)")
 	}
 }
 
@@ -592,28 +596,29 @@ func TestResolverWithOptions_ExtraPatternsExcludedFromAIQuery(t *testing.T) {
 }
 
 // TestResolverWithOptions_ExtraPatternLineNormalization verifies extra
-// patterns go through the same line normalization as ignore files: comments,
-// blank lines, and negation lines are skipped.
+// patterns go through the same line normalization as ignore files — comments
+// and blank lines are skipped, surrounding whitespace is trimmed — and that
+// a '!' line re-includes within the config layer.
 func TestResolverWithOptions_ExtraPatternLineNormalization(t *testing.T) {
 	root := t.TempDir()
 	touchFile(t, root, "app.log")
 	touchFile(t, root, "keep.txt")
+	touchFile(t, root, "other.txt")
 
 	r, err := NewResolverWithOptions(root, Options{ExtraPatterns: []string{
 		"# comment line",
 		"",
-		"!*.txt",      // negation: unsupported, skipped
+		"*.txt",
+		"!keep.txt",   // negation: re-includes keep.txt
 		"   *.log   ", // surrounding whitespace trimmed
 	}})
 	if err != nil {
 		t.Fatalf("NewResolverWithOptions: %v", err)
 	}
 
-	assertIgnored(t, r, joinRel(root, "app.log"), false) // real pattern honoured
-	assertNotIgnored(t, r, joinRel(root, "keep.txt"), false)
-	if len(r.patterns) != 1 {
-		t.Fatalf("compiled %d patterns, want 1 (comments/blanks/negation skipped): %+v", len(r.patterns), r.patterns)
-	}
+	assertIgnored(t, r, joinRel(root, "app.log"), false)     // real pattern honoured
+	assertIgnored(t, r, joinRel(root, "other.txt"), false)   // excluded by *.txt
+	assertNotIgnored(t, r, joinRel(root, "keep.txt"), false) // re-included by '!'
 }
 
 // TestResolverWithOptions_UnknownIgnoreFileRejected verifies an unrecognized
@@ -770,52 +775,65 @@ func TestResolver_SymlinkedRootDoesNotLeak(t *testing.T) {
 	assertNotIgnored(t, r, filepath.Join(link, "keep.txt"), false)
 }
 
-// TestResolver_SkipsGitDirDuringLoad verifies load() prunes the .git directory:
-// ignore files nested under .git must not be collected (and the walk avoids
-// descending into a potentially huge .git tree).
-func TestResolver_SkipsGitDirDuringLoad(t *testing.T) {
+// TestResolver_NeverLoadsGitDirRules verifies that ignore files below a .git
+// directory are never consulted — not for a root-level query (which never
+// reaches .git) and not even for a query INSIDE .git, whose chain would
+// otherwise load .git/objects/.gitignore. The .git directory is skipped on
+// the chain without being inspected at all.
+func TestResolver_NeverLoadsGitDirRules(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, ".gitignore", "build/\n")
 	// A .gitignore under .git that would (wrongly) ignore *.go if collected.
 	writeFile(t, root, ".git/info/exclude", "*.go\n")
 	writeFile(t, root, ".git/objects/.gitignore", "*.go\n")
 	touchFile(t, root, "main.go")
+	touchFile(t, root, ".git/objects/pack.go")
 
 	r, err := NewResolver(root)
 	if err != nil {
 		t.Fatalf("NewResolver: %v", err)
 	}
 
-	// main.go must NOT be ignored: the .gitignore files under .git were pruned.
+	// main.go must NOT be ignored: the .gitignore files under .git are never
+	// loaded.
 	assertNotIgnored(t, r, joinRel(root, "main.go"), false)
 	// build/ (from the real root .gitignore) is still honoured.
 	assertIgnored(t, r, joinRel(root, "build"), true)
+	// Even a path inside .git does not pick up .git/objects/.gitignore...
+	assertNotIgnored(t, r, joinRel(root, ".git/objects/pack.go"), false)
+	// ...while the root's own rules still apply beneath .git.
+	assertIgnored(t, r, joinRel(root, ".git/objects/build"), true)
 }
 
-// TestResolver_PrunesIgnoredSubtreeDuringLoad verifies load() prunes a
-// directory that is itself ignored by an earlier (root-level) rule: ignore
-// files beneath an ignored directory are irrelevant and reading them is wasted
-// work. Concretely, a nested ignore file under an ignored dir must not
-// contribute patterns.
-func TestResolver_PrunesIgnoredSubtreeDuringLoad(t *testing.T) {
+// TestResolver_IgnoredSubtreeNestedRulesDoNotLeak verifies the lazy
+// replacement for load-time pruning: a directory that is itself ignored by an
+// earlier (root-level) rule never contributes its nested ignore file to any
+// OTHER path, because a query for another path never loads it. For a path
+// BENEATH the ignored directory the nested file is irrelevant for a different
+// reason — the excluded ancestor already decides (D1) and the chain stops
+// before reaching it.
+func TestResolver_IgnoredSubtreeNestedRulesDoNotLeak(t *testing.T) {
 	root := t.TempDir()
 	// Ignore the whole vendored/ directory at the root.
 	writeFile(t, root, ".gitignore", "vendored/\n")
 	// A nested ignore file under the ignored dir that would (wrongly) ignore
-	// *.txt everywhere reachable from vendored/ if it were collected.
+	// *.txt everywhere reachable from vendored/ if it were consulted for other
+	// paths.
 	writeFile(t, root, "vendored/.gitignore", "*.txt\n")
 	touchFile(t, root, "notes.txt")
+	touchFile(t, root, "vendored/doc.md")
 
 	r, err := NewResolver(root)
 	if err != nil {
 		t.Fatalf("NewResolver: %v", err)
 	}
 
-	// notes.txt at the root is NOT ignored: vendored/'s nested ignore file was
-	// pruned (vendored/ itself is ignored, so its contents are irrelevant).
+	// notes.txt at the root is NOT ignored: vendored/'s nested ignore file is
+	// never loaded for a root-level query.
 	assertNotIgnored(t, r, joinRel(root, "notes.txt"), false)
 	// The ignored dir and its contents are still ignored by the root rule.
 	assertIgnored(t, r, joinRel(root, "vendored"), true)
+	assertIgnored(t, r, joinRel(root, "vendored/doc.md"), false)
 }
 
 // TestResolver_IgnoredByAIIgnore verifies that the origin-scoped query reports
@@ -1021,33 +1039,44 @@ func TestNewResolverContext_PreCancelledContextReturnsCanceled(t *testing.T) {
 	}
 }
 
-func TestNewResolverContext_CancelDuringWalkAborts(t *testing.T) {
+// TestNewResolverContext_ConstructionDoesNotWalk replaces the former
+// mid-walk cancellation test. Construction touches only the root, so there is
+// nothing to cancel: a context cancelled AFTER the build leaves the resolver
+// fully functional, and the build over a 10 000-entry tree is not where the
+// entries get read — the first query under a directory loads that directory
+// alone.
+func TestNewResolverContext_ConstructionDoesNotWalk(t *testing.T) {
 	root := t.TempDir()
-	// A tree large enough that walking it takes far longer than the 1ms
-	// cancel delay even on a RAM-cached filesystem (10k entries, at least
-	// one syscall each), so the cancellation deterministically lands
-	// mid-walk rather than before the walk starts.
+	writeFile(t, root, ".gitignore", "build/\n")
 	for i := 0; i < 100; i++ {
 		dir := fmt.Sprintf("d%03d", i)
 		for j := 0; j < 100; j++ {
 			touchFile(t, root, dir+fmt.Sprintf("/f%03d.txt", j))
 		}
 	}
+	// A rule that only a nested file contributes: nothing reads it until a
+	// query under its directory arrives.
+	writeFile(t, root, "d042/.gitignore", "*.txt\n")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	time.AfterFunc(time.Millisecond, cancel)
-
 	r, err := NewResolverContext(ctx, root)
-	if err == nil {
-		t.Fatal("expected the walk to be aborted by the mid-walk cancellation")
+	if err != nil {
+		t.Fatalf("NewResolverContext: %v", err)
 	}
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("error must wrap context.Canceled, got %v", err)
+	// Only the root has been resolved so far.
+	r.mu.Lock()
+	cached := len(r.cache)
+	r.mu.Unlock()
+	if cached != 0 {
+		t.Fatalf("construction cached %d directory entries, want 0 (no walk)", cached)
 	}
-	if r != nil {
-		t.Fatal("a cancelled build must not publish a resolver")
-	}
+
+	// Cancelling after the build changes nothing for the already-built
+	// resolver: queries keep resolving lazily.
+	cancel()
+	assertIgnored(t, r, joinRel(root, "build/out.o"), true)
+	assertIgnored(t, r, joinRel(root, "d042/f000.txt"), false) // nested file loaded on demand
+	assertNotIgnored(t, r, joinRel(root, "d041/f000.txt"), false)
 }
 
 func TestNewResolverContext_NilContextMeansBackground(t *testing.T) {
@@ -1062,8 +1091,12 @@ func TestNewResolverContext_NilContextMeansBackground(t *testing.T) {
 	assertIgnored(t, r, joinRel(root, "build/out.o"), true)
 }
 
-// TestReadIgnoreFile_ByteLimitExceeded verifies that an ignore file larger than
-// the per-file byte cap fails the build instead of being loaded partially.
+// TestReadIgnoreFile_ByteLimitExceeded verifies that an ignore file larger
+// than the per-file byte cap is refused instead of being loaded partially.
+// Under lazy resolution the refusal happens when the directory is first
+// queried, not at construction, and it fails that FILE's layer closed: every
+// path under the directory is reported ignored by the full query, while the
+// other origin's layer is unaffected.
 func TestReadIgnoreFile_ByteLimitExceeded(t *testing.T) {
 	t.Parallel()
 
@@ -1078,17 +1111,35 @@ func TestReadIgnoreFile_ByteLimitExceeded(t *testing.T) {
 		b.WriteByte('\n')
 	}
 	writeFile(t, root, ".gitignore", b.String())
+	writeFile(t, root, ".aiignore", "*.secret\n")
+	touchFile(t, root, "keep.txt")
+	touchFile(t, root, "creds.secret")
 
-	if _, err := NewResolver(root); err == nil {
-		t.Fatal("expected an error for an ignore file above the per-file byte cap")
-	} else if !strings.Contains(err.Error(), "byte limit") {
-		t.Errorf("error = %v, want an error mentioning the byte limit", err)
+	// Construction succeeds: nothing is read until a query arrives.
+	r, err := NewResolver(root)
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+	// The first query loads the root's files; the oversized .gitignore fails
+	// the full query closed for every path under the root...
+	assertIgnored(t, r, joinRel(root, "keep.txt"), false)
+	// ...but only for its own origin: the .aiignore layer still answers, and
+	// answers correctly.
+	if r.IgnoredByAIIgnore(joinRel(root, "keep.txt"), false) {
+		t.Errorf("IgnoredByAIIgnore(keep.txt) = true, want false (an oversized .gitignore must not fail the .aiignore layer)")
+	}
+	if !r.IgnoredByAIIgnore(joinRel(root, "creds.secret"), false) {
+		t.Errorf("IgnoredByAIIgnore(creds.secret) = false, want true (the .aiignore layer is intact)")
+	}
+	// The read itself refuses with the limit named.
+	if _, err := readIgnoreFile(joinRel(root, ".gitignore"), "", gitIgnoreFile); err == nil || !strings.Contains(err.Error(), "byte limit") {
+		t.Errorf("readIgnoreFile() error = %v, want an error mentioning the byte limit", err)
 	}
 }
 
 // TestReadIgnoreFile_RuleLimitExceeded verifies that an ignore file with more
-// compiled rules than the per-file cap fails the build instead of applying a
-// truncated rule set.
+// compiled rules than the per-file cap is refused instead of applying a
+// truncated rule set — at query time, failing the file's layer closed.
 func TestReadIgnoreFile_RuleLimitExceeded(t *testing.T) {
 	t.Parallel()
 
@@ -1098,55 +1149,41 @@ func TestReadIgnoreFile_RuleLimitExceeded(t *testing.T) {
 		fmt.Fprintf(&b, "pattern-%d\n", i)
 	}
 	writeFile(t, root, ".gitignore", b.String())
+	touchFile(t, root, "keep.txt")
 
-	if _, err := NewResolver(root); err == nil {
-		t.Fatal("expected an error for an ignore file above the per-file rule cap")
-	} else if !strings.Contains(err.Error(), "rule limit") {
-		t.Errorf("error = %v, want an error mentioning the rule limit", err)
+	r, err := NewResolver(root)
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
 	}
-}
-
-// TestReadIgnoreFile_CancelledContext verifies that readIgnoreFile aborts on a
-// done context and wraps context.Canceled so callers can match it with
-// errors.Is.
-func TestReadIgnoreFile_CancelledContext(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	writeFile(t, root, ".gitignore", "build/\n")
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	_, err := readIgnoreFile(ctx, joinRel(root, ".gitignore"), "", ".gitignore", &ignoreLoadBudget{})
-	if err == nil {
-		t.Fatal("expected an error from a cancelled context")
-	}
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("error must wrap context.Canceled, got %v", err)
+	assertIgnored(t, r, joinRel(root, "keep.txt"), false) // fail closed
+	if _, err := readIgnoreFile(joinRel(root, ".gitignore"), "", gitIgnoreFile); err == nil || !strings.Contains(err.Error(), "rule limit") {
+		t.Errorf("readIgnoreFile() error = %v, want an error mentioning the rule limit", err)
 	}
 }
 
 // TestReadIgnoreFile_NormalFile guards that streaming with limits leaves the
-// parsing behaviour for ordinary files unchanged.
+// parsing behaviour for ordinary files unchanged, negation included.
 func TestReadIgnoreFile_NormalFile(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
 	writeFile(t, root, ".gitignore", "# comment\nbuild/\n*.log\n!keep.log\n\n")
 
-	pats, err := readIgnoreFile(context.Background(), joinRel(root, ".gitignore"), "", ".gitignore", &ignoreLoadBudget{})
+	pats, err := readIgnoreFile(joinRel(root, ".gitignore"), "", gitIgnoreFile)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(pats) != 2 {
-		t.Fatalf("len(patterns) = %d, want 2: %+v", len(pats), pats)
+	if len(pats) != 3 {
+		t.Fatalf("len(patterns) = %d, want 3: %+v", len(pats), pats)
 	}
-	if !pats[0].dirOnly || pats[0].origin != gitIgnoreFile {
+	if !pats[0].dirOnly || pats[0].negate || pats[0].origin != gitIgnoreFile {
 		t.Errorf("first pattern = %+v, want a dirOnly .gitignore rule", pats[0])
 	}
-	if pats[1].origin != gitIgnoreFile || pats[1].glob != "**/*.log" {
+	if pats[1].negate || pats[1].origin != gitIgnoreFile || pats[1].glob != "**/*.log" {
 		t.Errorf("second pattern = %+v, want origin .gitignore glob **/*.log", pats[1])
+	}
+	if !pats[2].negate || pats[2].glob != "**/keep.log" {
+		t.Errorf("third pattern = %+v, want a negation rule for keep.log", pats[2])
 	}
 }
 
@@ -1307,5 +1344,577 @@ func lockPermissionDir(t *testing.T, dir string) {
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
 	if _, err := os.Lstat(filepath.Join(dir, "probe")); !errors.Is(err, os.ErrPermission) {
 		t.Skip("mode bits do not deny directory access on this platform")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Lazy resolution: no walk, fail-closed queries, cache semantics
+// ---------------------------------------------------------------------------
+
+// TestResolver_UnreadableSubtreeConstructsAndFailsClosed is the headline
+// property of lazy resolution: a root whose subtree contains an unreadable
+// directory builds fine (the former load walk would have failed here), paths
+// outside that directory answer normally, and every entry point fails closed
+// for a query under it — Ignored (strict resolution refuses), Match (the
+// directory's ignore files cannot be loaded) and IgnoredByAIIgnore.
+func TestResolver_UnreadableSubtreeConstructsAndFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, ".gitignore", "*.log\n")
+	touchFile(t, root, "keep.txt")
+	touchFile(t, root, "app.log")
+	locked := filepath.Join(root, "locked")
+	if err := os.Mkdir(locked, 0o755); err != nil {
+		t.Fatalf("Mkdir(%q): %v", locked, err)
+	}
+	child := filepath.Join(locked, "file.txt")
+	if err := os.WriteFile(child, []byte("x"), 0o644); err != nil {
+		t.Fatalf("WriteFile(%q): %v", child, err)
+	}
+	lockPermissionDir(t, locked)
+
+	r, err := NewResolver(root)
+	if err != nil {
+		t.Fatalf("NewResolver over a root with an unreadable subtree: %v (construction must not walk)", err)
+	}
+
+	// Paths outside the unreadable directory are unaffected by it.
+	assertNotIgnored(t, r, joinRel(root, "keep.txt"), false)
+	assertIgnored(t, r, joinRel(root, "app.log"), false)
+
+	// A query under the unreadable directory fails closed on every entry
+	// point.
+	assertIgnored(t, r, child, false)                                   // Ignored: strict resolve refuses
+	assertIgnored(t, r, joinRel(root, "locked/file.txt"), false)        // Match: the directory cannot be loaded
+	assertIgnored(t, r, joinRel(root, "locked/deeper/file.txt"), false) // Match: ...as does its chain
+	if !r.IgnoredByAIIgnore(child, false) {
+		t.Errorf("IgnoredByAIIgnore(%q) = false, want true (fail closed)", child)
+	}
+	if !r.IgnoredByAIIgnore(joinRel(root, "locked/file.txt"), false) {
+		t.Errorf("IgnoredByAIIgnore(locked/file.txt) = false, want true (fail closed)")
+	}
+	// The directory itself is resolvable (its parent is readable) and, like
+	// any directory, is judged by its PARENT's rules — its own ignore files
+	// never apply to itself — so it is not ignored; everything beneath it is.
+	assertNotIgnored(t, r, joinRel(root, "locked"), true)
+	assertIgnored(t, r, joinRel(root, "locked/anything.txt"), false)
+}
+
+// TestResolver_GitignoreConformance pins gitignore matching semantics through
+// the public Match API, one root per case.
+func TestResolver_GitignoreConformance(t *testing.T) {
+	cases := []struct {
+		name      string
+		gitignore string
+		path      string
+		isDir     bool
+		want      bool
+	}{
+		// Anchoring.
+		{"leading slash anchors to the root", "/secret\n", "secret", false, true},
+		{"leading slash does not match nested", "/secret\n", "deep/secret", false, false},
+		{"internal slash anchors implicitly", "src/temp\n", "src/temp", false, true},
+		{"internal slash does not match nested", "src/temp\n", "other/src/temp", false, false},
+		{"bare name matches at any depth", "node_modules\n", "a/b/node_modules", true, true},
+		{"bare name matches the directory itself", "node_modules\n", "node_modules", true, true},
+		{"bare name matches a file at any depth", "*.log\n", "deep/app.log", false, true},
+		// Directory-only rules.
+		{"trailing slash matches a directory", "build/\n", "build", true, true},
+		{"trailing slash does not match a file", "build/\n", "build", false, false},
+		{"trailing slash carries to the contents", "build/\n", "build/out.txt", false, true},
+		// Doublestar. doublestar's "docs/**" also matches docs itself, where git
+		// matches only what is inside; the deviation is pinned as documented.
+		{"doublestar suffix matches inside", "docs/**\n", "docs/a/b.md", false, true},
+		{"doublestar suffix matches the directory itself (doublestar deviation)", "docs/**\n", "docs", true, true},
+		{"doublestar prefix matches any depth", "**/generated\n", "x/y/generated", true, true},
+		{"doublestar prefix matches depth zero", "**/generated\n", "generated", true, true},
+		{"doublestar middle matches zero directories", "foo/**/bar\n", "foo/bar", false, true},
+		{"doublestar middle matches several directories", "foo/**/bar\n", "foo/a/b/bar", false, true},
+		{"bare doublestar matches everything", "**\n", "a/b/c", false, true},
+		// Negation.
+		{"last match wins: negation re-includes", "*.log\n!keep.log\n", "keep.log", false, false},
+		{"last match wins: re-inclusion is per path", "*.log\n!keep.log\n", "other.log", false, true},
+		{"order matters: a later exclusion wins", "!keep.log\n*.log\n", "keep.log", false, true},
+		{"negation cannot re-include inside an excluded directory (D1)", "parent/\n!parent/keep.txt\n", "parent/keep.txt", false, true},
+		{"the excluded directory itself can be re-included", "parent/\n!parent/\n", "parent/keep.txt", false, false},
+		{"dir-only negation leaves a same-named file excluded", "build\n!build/\n", "build", false, true},
+		{"dir-only negation re-includes the directory", "build\n!build/\n", "build", true, false},
+		{"escaped leading bang is a literal, not a negation", "\\!keep.log\n", "!keep.log", false, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, root, ".gitignore", c.gitignore)
+			r, err := NewResolver(root)
+			if err != nil {
+				t.Fatalf("NewResolver: %v", err)
+			}
+			if got := r.Match(c.path, c.isDir); got != c.want {
+				t.Errorf("Match(%q, dir=%v) with %q = %v, want %v", c.path, c.isDir, c.gitignore, got, c.want)
+			}
+		})
+	}
+}
+
+// TestResolver_NestedFilePrecedence pins git's cross-file order: a deeper
+// directory's file takes precedence over a shallower one, for exclusions and
+// negations alike, and never reaches outside its directory.
+func TestResolver_NestedFilePrecedence(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, ".gitignore", "*.log\n")
+	writeFile(t, root, "pkg/.gitignore", "!keep.log\n*.gen.go\n")
+	r, err := NewResolver(root)
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+	cases := []struct {
+		rel  string
+		want bool
+	}{
+		{"keep.log", true},          // root rule: the nested file does not reach the root
+		{"pkg/keep.log", false},     // deeper file re-includes
+		{"pkg/sub/keep.log", false}, // ...at any depth beneath it
+		{"pkg/x.gen.go", true},      // deeper file excludes
+		{"x.gen.go", false},         // ...only beneath its directory
+		{"other/x.gen.go", false},   // ...not in a sibling
+	}
+	for _, c := range cases {
+		if got := r.Match(c.rel, false); got != c.want {
+			t.Errorf("Match(%q) = %v, want %v", c.rel, got, c.want)
+		}
+	}
+}
+
+// TestResolver_ParentExcludedByRootNotReincludedByNestedFile is D1 across
+// files: once the root file excludes a directory, a negation in that
+// directory's own file cannot re-include anything beneath it.
+func TestResolver_ParentExcludedByRootNotReincludedByNestedFile(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, ".gitignore", "parent/\n")
+	writeFile(t, root, "parent/.gitignore", "!keep.txt\n")
+	r, err := NewResolver(root)
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+	if got := r.Match("parent/keep.txt", false); !got {
+		t.Errorf("Match(parent/keep.txt) = false, want true (a nested negation cannot re-include inside an excluded directory)")
+	}
+
+	// The same nested negation does apply when the root does NOT exclude the
+	// directory: keep.txt is re-included, other.txt is excluded.
+	root2 := t.TempDir()
+	writeFile(t, root2, "parent/.gitignore", "*.txt\n!keep.txt\n")
+	r2, err := NewResolver(root2)
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+	if got := r2.Match("parent/keep.txt", false); got {
+		t.Errorf("Match(parent/keep.txt) = true, want false (the nested negation applies when the parent is not excluded)")
+	}
+	if got := r2.Match("parent/other.txt", false); !got {
+		t.Errorf("Match(parent/other.txt) = false, want true")
+	}
+}
+
+// TestResolver_LayersAreIndependentUnion pins the hard-deny model: each
+// origin is evaluated as its own layer with last-match-wins inside it, and
+// Ignored is the union. A '!' in one origin never re-includes what another
+// origin excludes.
+func TestResolver_LayersAreIndependentUnion(t *testing.T) {
+	t.Run("aiignore negation does not re-include a gitignore exclusion", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".gitignore", "*.log\n")
+		writeFile(t, root, ".aiignore", "!keep.log\n")
+		touchFile(t, root, "keep.log")
+		r, err := NewResolver(root)
+		if err != nil {
+			t.Fatalf("NewResolver: %v", err)
+		}
+		assertIgnored(t, r, joinRel(root, "keep.log"), false) // the .gitignore layer decides for Ignored
+		if r.IgnoredByAIIgnore(joinRel(root, "keep.log"), false) {
+			t.Errorf("IgnoredByAIIgnore(keep.log) = true, want false (the .aiignore layer re-includes it)")
+		}
+	})
+	t.Run("gitignore negation does not re-include an aiignore exclusion", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".gitignore", "!creds.secret\n")
+		writeFile(t, root, ".aiignore", "*.secret\n")
+		touchFile(t, root, "creds.secret")
+		r, err := NewResolver(root)
+		if err != nil {
+			t.Fatalf("NewResolver: %v", err)
+		}
+		assertIgnored(t, r, joinRel(root, "creds.secret"), false) // the .aiignore layer holds (hard deny)
+		if !r.IgnoredByAIIgnore(joinRel(root, "creds.secret"), false) {
+			t.Errorf("IgnoredByAIIgnore(creds.secret) = false, want true")
+		}
+	})
+	t.Run("config negation does not re-include a gitignore exclusion", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".gitignore", "*.log\n")
+		touchFile(t, root, "app.log")
+		r, err := NewResolverWithOptions(root, Options{ExtraPatterns: []string{"!app.log"}})
+		if err != nil {
+			t.Fatalf("NewResolverWithOptions: %v", err)
+		}
+		assertIgnored(t, r, joinRel(root, "app.log"), false)
+	})
+	t.Run("aiignore negation of a parent-excluded path is still hard-denied", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".aiignore", "secret/\n")
+		// The nested .aiignore sits inside the excluded directory: it cannot
+		// re-include (D1) even within the same origin.
+		writeFile(t, root, "secret/.aiignore", "!*.key\n")
+		r, err := NewResolver(root)
+		if err != nil {
+			t.Fatalf("NewResolver: %v", err)
+		}
+		if !r.IgnoredByAIIgnore(joinRel(root, "secret/a.key"), false) {
+			t.Errorf("IgnoredByAIIgnore(secret/a.key) = false, want true (D1: the excluded parent decides)")
+		}
+	})
+}
+
+// cachedEntry returns the cached resolution of dir (nil when absent) under
+// the resolver's mutex — a white-box probe for the cache-semantics tests.
+func (r *Resolver) cachedEntry(dir string) *dirEntry {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cache[dir]
+}
+
+// TestResolver_EditedIgnoreFileVisibleAfterTTLAndInvalidate pins the cache
+// contract with a virtual clock (no sleeps): an edit is served stale inside
+// the TTL, becomes visible once the TTL elapses, and becomes visible
+// immediately through InvalidateDir / Invalidate.
+func TestResolver_EditedIgnoreFileVisibleAfterTTLAndInvalidate(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, ".aiignore", "*.log\n")
+	touchFile(t, root, "app.log")
+	touchFile(t, root, "note.tmp")
+	touchFile(t, root, "readme.md")
+	r, err := NewResolver(root)
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	r.clock = func() time.Time { return now }
+
+	assertIgnored(t, r, joinRel(root, "app.log"), false)
+	assertNotIgnored(t, r, joinRel(root, "note.tmp"), false)
+
+	// Edit: also exclude *.tmp (the size changes, so stat validation sees it).
+	writeFile(t, root, ".aiignore", "*.log\n*.tmp\n")
+	// Inside the TTL the cached entry is served as-is: the edit is not yet
+	// visible...
+	assertNotIgnored(t, r, joinRel(root, "note.tmp"), false)
+	// ...until the TTL elapses on the injected clock.
+	now = now.Add(2 * r.ttl)
+	assertIgnored(t, r, joinRel(root, "note.tmp"), false)
+
+	// Edit again; InvalidateDir makes the change visible immediately, with
+	// the clock not advanced.
+	writeFile(t, root, ".aiignore", "*.log\n*.tmp\n*.md\n")
+	assertNotIgnored(t, r, joinRel(root, "readme.md"), false) // served from the cache reloaded above
+	r.InvalidateDir(root)
+	assertIgnored(t, r, joinRel(root, "readme.md"), false)
+
+	// Invalidate() forgets everything just the same.
+	writeFile(t, root, ".aiignore", "*.log\n*.tmp\n*.md\n!readme.md\n")
+	assertIgnored(t, r, joinRel(root, "readme.md"), false) // still cached
+	r.Invalidate()
+	assertNotIgnored(t, r, joinRel(root, "readme.md"), false)
+
+	// A nested directory's edit follows the same rule through its own key.
+	writeFile(t, root, "pkg/.aiignore", "*.gen\n")
+	assertIgnored(t, r, joinRel(root, "pkg/x.gen"), false)
+	writeFile(t, root, "pkg/.aiignore", "*.gen\n*.old\n")
+	assertNotIgnored(t, r, joinRel(root, "pkg/x.old"), false)
+	r.InvalidateDir(joinRel(root, "pkg"))
+	assertIgnored(t, r, joinRel(root, "pkg/x.old"), false)
+}
+
+// TestResolver_ExpiredEntryIsValidatedNotReloaded pins that a TTL-expired
+// entry is re-STAT'ed, not re-read: an unrelated sibling appearing in the
+// directory (which moves the directory mtime but no ignore file) keeps the
+// very same entry, while an ignore-file edit produces a new one.
+func TestResolver_ExpiredEntryIsValidatedNotReloaded(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, ".aiignore", "*.log\n")
+	touchFile(t, root, "a.log")
+	r, err := NewResolver(root)
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	r.clock = func() time.Time { return now }
+
+	assertIgnored(t, r, joinRel(root, "a.log"), false)
+	first := r.cachedEntry(r.Root())
+	if first == nil {
+		t.Fatal("root entry not cached after a query")
+	}
+
+	// Unrelated sibling: directory mtime moves, ignore files do not.
+	touchFile(t, root, "unrelated.txt")
+	now = now.Add(2 * r.ttl)
+	assertIgnored(t, r, joinRel(root, "a.log"), false)
+	if got := r.cachedEntry(r.Root()); got != first {
+		t.Errorf("root entry was reloaded after an unrelated sibling appeared; want the same entry validated by stat")
+	}
+
+	// Ignore-file edit: a new entry with the new rule.
+	writeFile(t, root, ".aiignore", "*.log\n*.tmp\n")
+	now = now.Add(2 * r.ttl)
+	assertIgnored(t, r, joinRel(root, "a.tmp"), false)
+	if got := r.cachedEntry(r.Root()); got == first {
+		t.Errorf("root entry was not reloaded after its ignore file changed")
+	}
+}
+
+// TestResolver_CacheIsBoundedLRU pins both cache bounds: the entry count
+// evicts the least-recently-used directory, and the rule budget evicts LRU
+// entries until the total is back under it.
+func TestResolver_CacheIsBoundedLRU(t *testing.T) {
+	newTree := func(t *testing.T) (*Resolver, string) {
+		t.Helper()
+		root := t.TempDir()
+		for _, name := range []string{"a", "b", "c"} {
+			writeFile(t, root, name+"/.aiignore", "*."+name+"\n")
+			touchFile(t, root, name+"/x."+name)
+		}
+		r, err := NewResolver(root)
+		if err != nil {
+			t.Fatalf("NewResolver: %v", err)
+		}
+		return r, root
+	}
+
+	t.Run("entry count", func(t *testing.T) {
+		r, root := newTree(t)
+		r.maxDirs = 2
+		base := r.Root() // cache keys are the canonical root plus segments
+		assertIgnored(t, r, joinRel(root, "a/x.a"), false)
+		assertIgnored(t, r, joinRel(root, "b/x.b"), false) // evicts a (root was touched by this query)
+		if r.cachedEntry(joinRel(base, "a")) != nil {
+			t.Errorf("a still cached after exceeding maxDirs; want the LRU entry evicted")
+		}
+		if r.cachedEntry(joinRel(base, "b")) == nil || r.cachedEntry(base) == nil {
+			t.Errorf("root/b not cached; want {root, b}")
+		}
+		assertIgnored(t, r, joinRel(root, "a/x.a"), false) // reloads a, evicts b
+		if r.cachedEntry(joinRel(base, "b")) != nil {
+			t.Errorf("b still cached after a was reloaded; want the LRU entry evicted")
+		}
+	})
+
+	t.Run("rule budget", func(t *testing.T) {
+		r, root := newTree(t)
+		r.maxRules = 2
+		assertIgnored(t, r, joinRel(root, "a/x.a"), false)
+		assertIgnored(t, r, joinRel(root, "b/x.b"), false)
+		assertIgnored(t, r, joinRel(root, "c/x.c"), false) // 3 rules > budget: evicts a
+		r.mu.Lock()
+		total := r.cachedRules
+		r.mu.Unlock()
+		if total > r.maxRules {
+			t.Errorf("cachedRules = %d, want <= %d", total, r.maxRules)
+		}
+		if r.cachedEntry(joinRel(r.Root(), "a")) != nil {
+			t.Errorf("a still cached after exceeding maxRules; want the LRU entry evicted")
+		}
+	})
+}
+
+// TestResolver_ConcurrentQueries exercises the mutex-guarded cache under
+// concurrency so the race detector can vet the lock discipline (loads run
+// outside the mutex; a load racing an invalidation is not cached).
+func TestResolver_ConcurrentQueries(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, ".aiignore", "*.log\n")
+	for i := 0; i < 16; i++ {
+		dir := "d" + strconv.Itoa(i%4)
+		writeFile(t, root, dir+"/.aiignore", "*."+dir+"\n")
+		touchFile(t, root, dir+"/x."+dir)
+		touchFile(t, root, dir+"/keep.txt")
+	}
+	r, err := NewResolver(root)
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				dir := "d" + strconv.Itoa((g+i)%4)
+				if !r.Ignored(joinRel(root, dir+"/x."+dir), false) {
+					t.Errorf("x.%s not ignored", dir)
+					return
+				}
+				if r.Ignored(joinRel(root, dir+"/keep.txt"), false) {
+					t.Errorf("keep.txt ignored")
+					return
+				}
+				if i%50 == 0 {
+					r.InvalidateDir(joinRel(root, dir))
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+// TestMulti_OverlappingRoots pins D2 and the first-match rule for overlapping
+// roots (a workspace root A containing a work directory B).
+//
+// With identical options, the outer resolver's ancestor chain reaches B's
+// directory like any other directory, so B's ignore files are ordinary nested
+// files of A's tree and first-match Ignored already honours them; the
+// direction that differs is the OUTER root's rules, which a nested-first
+// delegation does not consult. IgnoredByAIIgnore unions every containing
+// root's resolver, which becomes decisive when the delegated root's resolver
+// cannot see the file at all — an outer resolver that does not honour
+// .aiignore: the nested root's exclusion is then reported by the union alone.
+func TestMulti_OverlappingRoots(t *testing.T) {
+	outer := t.TempDir()
+	inner := filepath.Join(outer, "work")
+	writeFile(t, inner, ".aiignore", "*.inner\nboth.txt\n")
+	writeFile(t, inner, ".gitignore", "gitonly.txt\n")
+	writeFile(t, outer, ".aiignore", "*.outer\nboth.txt\n")
+	for _, name := range []string{"x.inner", "x.outer", "both.txt", "gitonly.txt", "keep.txt"} {
+		touchFile(t, inner, name)
+	}
+
+	// outer first: RootFor/Ignored delegate to outer, whose chain reaches
+	// the nested directory and its ignore files.
+	m, err := NewMulti(nil, outer, inner)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+	if got := m.RootFor(joinRel(inner, "keep.txt")); got == nil || got.Root() != canonicalRoot(t, outer) {
+		t.Errorf("RootFor(inner path) = %v, want the outer (first) resolver", got)
+	}
+	assertIgnored(t, m, joinRel(inner, "x.inner"), false) // inner's .aiignore, a nested file of outer's tree
+	assertIgnored(t, m, joinRel(inner, "gitonly.txt"), false)
+	assertIgnored(t, m, joinRel(inner, "x.outer"), false)  // outer's own rule
+	assertIgnored(t, m, joinRel(inner, "both.txt"), false) // excluded by both roots
+	assertNotIgnored(t, m, joinRel(inner, "keep.txt"), false)
+
+	// The .aiignore union reports every containing root's exclusion and
+	// keeps .gitignore out.
+	for _, name := range []string{"x.inner", "x.outer", "both.txt"} {
+		if !m.IgnoredByAIIgnore(joinRel(inner, name), false) {
+			t.Errorf("Multi.IgnoredByAIIgnore(%s) = false, want true", name)
+		}
+	}
+	if m.IgnoredByAIIgnore(joinRel(inner, "gitonly.txt"), false) {
+		t.Errorf("Multi.IgnoredByAIIgnore(gitonly.txt) = true, want false (.gitignore is not an .aiignore rule)")
+	}
+	if m.IgnoredByAIIgnore(joinRel(inner, "keep.txt"), false) {
+		t.Errorf("Multi.IgnoredByAIIgnore(keep.txt) = true, want false")
+	}
+
+	// inner first: the delegation flips, so the OUTER root's rules are no
+	// longer consulted by Ignored (first match); the union still reports them.
+	m2, err := NewMulti(nil, inner, outer)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+	if got := m2.RootFor(joinRel(inner, "keep.txt")); got == nil || got.Root() != canonicalRoot(t, inner) {
+		t.Errorf("RootFor(inner path) = %v, want the inner (first) resolver", got)
+	}
+	assertIgnored(t, m2, joinRel(inner, "x.inner"), false)
+	assertIgnored(t, m2, joinRel(inner, "gitonly.txt"), false)
+	assertNotIgnored(t, m2, joinRel(inner, "x.outer"), false) // outer-only rule: outside the inner delegation
+	if !m2.IgnoredByAIIgnore(joinRel(inner, "x.outer"), false) {
+		t.Errorf("Multi.IgnoredByAIIgnore(x.outer) = false, want true (union over the outer root)")
+	}
+	// A path under the outer root but outside inner: inner never contains it.
+	assertIgnored(t, m2, joinRel(outer, "y.outer"), false)
+	if m2.IgnoredByAIIgnore(joinRel(outer, "y.inner"), false) {
+		t.Errorf("Multi.IgnoredByAIIgnore(outer y.inner) = true, want false (inner's rules do not reach the parent)")
+	}
+
+	// Heterogeneous resolvers: the delegated (outer) resolver does not honour
+	// .aiignore at all, so the nested root's exclusion is invisible to Ignored
+	// and reported by the union alone — the D2 case proper.
+	outerR, err := NewResolverWithOptions(outer, Options{IgnoreFiles: []string{".gitignore"}})
+	if err != nil {
+		t.Fatalf("NewResolverWithOptions(outer): %v", err)
+	}
+	innerR, err := NewResolver(inner)
+	if err != nil {
+		t.Fatalf("NewResolver(inner): %v", err)
+	}
+	m3 := NewMultiFromResolvers(nil, outerR, innerR)
+	if m3 == nil {
+		t.Fatal("NewMultiFromResolvers = nil")
+	}
+	assertNotIgnored(t, m3, joinRel(inner, "x.inner"), false) // delegated to the .gitignore-only outer resolver
+	if !m3.IgnoredByAIIgnore(joinRel(inner, "x.inner"), false) {
+		t.Errorf("Multi.IgnoredByAIIgnore(x.inner) = false, want true (exclusion by the non-delegated root alone)")
+	}
+	assertIgnored(t, m3, joinRel(inner, "gitonly.txt"), false) // outer's .gitignore layer still applies
+}
+
+// ---------------------------------------------------------------------------
+// Benchmarks: per-query cost is independent of sibling count
+// ---------------------------------------------------------------------------
+
+// BenchmarkResolver_QuerySiblingCount measures steady-state queries (the
+// directory cache warm) in a directory holding 10 vs 10 000 siblings: the
+// cost must not depend on how many siblings the directory has, because a
+// query stats and reads only the directory's own ignore files.
+func BenchmarkResolver_QuerySiblingCount(b *testing.B) {
+	for _, n := range []int{10, 10_000} {
+		b.Run("siblings="+strconv.Itoa(n), func(b *testing.B) {
+			root := b.TempDir()
+			writeFile(b, root, ".gitignore", "*.log\nignored/\n")
+			for i := 0; i < n; i++ {
+				touchFile(b, root, "pkg/f"+strconv.Itoa(i)+".txt")
+			}
+			r, err := NewResolver(root)
+			if err != nil {
+				b.Fatalf("NewResolver: %v", err)
+			}
+			target := filepath.Join(root, "pkg", "f0.txt")
+			ignoredDir := filepath.Join(root, "pkg", "ignored")
+			// Warm the per-directory cache so the loop measures steady state.
+			r.Ignored(target, false)
+			r.Ignored(ignoredDir, true)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if r.Ignored(target, false) {
+					b.Fatal("target unexpectedly ignored")
+				}
+				if !r.Ignored(ignoredDir, true) {
+					b.Fatal("ignored/ not ignored")
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkNewResolver_SiblingCount measures construction over a directory
+// holding 10 vs 10 000 siblings: construction canonicalizes the root and
+// probes case sensitivity only, so it is independent of the sibling count.
+func BenchmarkNewResolver_SiblingCount(b *testing.B) {
+	for _, n := range []int{10, 10_000} {
+		b.Run("siblings="+strconv.Itoa(n), func(b *testing.B) {
+			root := b.TempDir()
+			writeFile(b, root, ".gitignore", "*.log\n")
+			for i := 0; i < n; i++ {
+				touchFile(b, root, "pkg/f"+strconv.Itoa(i)+".txt")
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := NewResolver(root); err != nil {
+					b.Fatalf("NewResolver: %v", err)
+				}
+			}
+		})
 	}
 }

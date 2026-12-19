@@ -83,17 +83,26 @@ type EditFileInput struct {
 	NewString string `json:"new_string"`
 }
 
-// Judge uses session roots check for write operations.
+// Judge refuses a target excluded by .aiignore — or an .aiignore file itself
+// — outright (a Deny the registry turns into a flat refusal), then applies
+// the session-roots check for write operations.
 func (t *EditFileTool) Judge(ctx context.Context, input json.RawMessage) tools.JudgeOutcome {
 	var params EditFileInput
 	if err := json.Unmarshal(input, &params); err != nil {
 		return tools.JudgeOutcome{}
 	}
+	// Mutation gate on the spelling: edit_file resolves a final-component
+	// symlink and rewrites its TARGET, so a link named ".aiignore" pointing
+	// elsewhere would otherwise let the model rewrite the ignore rules through
+	// that target — the name is refused before resolution hides it.
+	if outcome, denied := aiIgnoreMutationSpelled(ctx, params.Path); denied {
+		return outcome
+	}
 	params.Path = resolvePath(ctx, params.Path)
 	if err := validateResolvedPath(params.Path); err != nil {
 		return softOutcome(false, err.Error(), tools.ReasonCodeOutsideSessionRoots)
 	}
-	return judgeWriteInSessionRoots(ctx, params.Path)
+	return judgeWriteInSessionRoots(ctx, params.Path, false)
 }
 
 // atomicWriteFile writes data to path atomically: the content is written to a
